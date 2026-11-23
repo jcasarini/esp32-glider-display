@@ -1,5 +1,5 @@
 // Artificial Horizon Indicator using ESP32S3 and MPU6050 with GC9A01 Round Display
-// Screens: horizon (MPU6050), heading (QMC5883P), altitude and vertical speed (BMP280)
+// Screens: horizon, heading, altitude, barometric vario and IMU-assisted vario
 // Button on GPIO 6 (to GND, INPUT_PULLUP) cycles the screens
 // An open source project by LazyDays Creation https://www.facebook.com/lazydayyt
 
@@ -108,6 +108,9 @@ static bool sensorOk = false;
 static float gyroBiasX = 0, gyroBiasY = 0; // rad/s
 static float rollOffset = 0, pitchOffset = 0; // accel angle offsets from startup calibration
 static float rollDeg = 0, pitchDeg = 0;
+static float gravityReference = 9.80665f;
+static float verticalAcceleration;
+static bool accelerationValid;
 
 static void accelAngles(const sensors_event_t &a, float &roll, float &pitch)
 {
@@ -120,7 +123,7 @@ static void accelAngles(const sensors_event_t &a, float &roll, float &pitch)
 static void calibrateSensor()
 {
     const int N = 200;
-    float sgx = 0, sgy = 0, sr = 0, sp = 0;
+    float sgx = 0, sgy = 0, sr = 0, sp = 0, gravitySum = 0;
     for (int i = 0; i < N; i++)
     {
         sensors_event_t a, g, t;
@@ -129,10 +132,15 @@ static void calibrateSensor()
         accelAngles(a, r, p);
         sgx += g.gyro.x;
         sgy += g.gyro.y;
+        const float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
+        gravitySum += sqrtf(ax * ax + ay * ay + az * az);
         sr += r;
         sp += p;
         delay(5);
     }
+    const float measuredGravity = gravitySum / N;
+    if (measuredGravity >= 9.0f && measuredGravity <= 10.6f)
+        gravityReference = measuredGravity;
     gyroBiasX = sgx / N;
     gyroBiasY = sgy / N;
     rollOffset = sr / N;   // whatever the board reads at boot becomes "zero"
@@ -151,10 +159,15 @@ static void updateSensor()
     float dt = (nowUs - lastUs) * 1e-6f;
     if (dt < 0.01f) return;
     lastUs = nowUs;
-    if (dt > 0.1f) dt = 0.1f;
+    const bool timely = dt <= 0.1f;
+    if (!timely) dt = 0.1f;
 
     sensors_event_t a, g, t;
-    mpu.getEvent(&a, &g, &t);
+    if (!mpu.getEvent(&a, &g, &t))
+    {
+        accelerationValid = false;
+        return;
+    }
 
     float accRoll, accPitch;
     accelAngles(a, accRoll, accPitch);
@@ -164,30 +177,61 @@ static void updateSensor()
 
     rollDeg = ALPHA * (rollDeg + gx * dt) + (1.0f - ALPHA) * accRoll;
     pitchDeg = ALPHA * (pitchDeg + gy * dt) + (1.0f - ALPHA) * accPitch;
+
+    // Restore the startup angles removed from the display's attitude zero.
+    // The resulting gravity projection uses MPU axes, not display signs.
+    const float roll = (rollDeg + rollOffset) * DEG_TO_RAD;
+    const float pitch = (pitchDeg + pitchOffset) * DEG_TO_RAD;
+    const float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
+    const float cp = cosf(pitch);
+    const float up = -ax * sinf(pitch) + ay * sinf(roll) * cp + az * cosf(roll) * cp;
+    verticalAcceleration = up - gravityReference;
+    accelerationValid = timely && fabsf(roll) < PI / 4 && fabsf(pitch) < PI / 4 &&
+                        fabsf(verticalAcceleration) <= 4.0f &&
+                        fabsf(ax) < 18.0f && fabsf(ay) < 18.0f && fabsf(az) < 18.0f;
 }
 
 // ---------------- Screens + button ----------------
-static lv_obj_t *screens[4];
-static lv_obj_t *varioValue, *compassStatus;
+enum Screen : uint8_t { Horizon, Compass, Altimeter, BaroVario, FusedVario, ScreenCount };
+static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent);
+static lv_obj_t *screens[ScreenCount];
+static lv_obj_t *baroValue, *fusedValue, *fusionStatus, *compassStatus;
+static lv_obj_t *attitudeReadout, *altitudeMeters;
+static bool varioFaceValid;
+static int varioFaceTenths;
 static bool collecting = false;
 static void compassHold(uint32_t now);
-static uint8_t currentScreen = 0;
+static Screen currentScreen = Horizon;
 static bool headingReset = true; // re-seed heading filter when screen 2 is entered
 static bool altReset = true;     // re-seed altitude filter when screen 3 is entered
 static int lastHeadingDeg = -1;
 static int lastAltFt = -1;
+static int lastAltMeters = -1;
 static int lastNeedle = -1;
 
 static void nextScreen()
 {
-    currentScreen = (currentScreen + 1) % 4;
-    if (currentScreen == 1)
+    currentScreen = static_cast<Screen>((currentScreen + 1) % ScreenCount);
+    if (currentScreen == Compass)
     {
         headingReset = true;
         lastHeadingDeg = -1;
         lv_label_set_text_static(ui_Label1, "---");
     }
-    if (currentScreen == 2) { altReset = true; lastAltFt = -1; lastNeedle = -1; }
+    if (currentScreen == Altimeter)
+    {
+        altReset = true;
+        lastAltFt = lastAltMeters = lastNeedle = -1;
+        lv_label_set_text_static(ui_labelfeet, "---");
+        lv_label_set_text_static(altitudeMeters, "---");
+    }
+    if (currentScreen == BaroVario) lv_label_set_text_static(baroValue, "--.-");
+    if (currentScreen == FusedVario)
+    {
+        lv_label_set_text_static(fusedValue, "--.-");
+        lv_label_set_text_static(fusionStatus, "");
+    }
+    varioFaceValid = false;
     lv_scr_load(screens[currentScreen]);
 }
 
@@ -211,7 +255,7 @@ static void handleButton(uint32_t now)
         }
         else if (!held && !collecting) nextScreen();
     }
-    if (stable == LOW && !held && currentScreen == 1 && now - pressed >= 1200)
+    if (stable == LOW && !held && currentScreen == Compass && now - pressed >= 1200)
     {
         held = true;
         compassHold(now);
@@ -227,6 +271,8 @@ struct CompassCalibration
     float offset[3];
     float scale[3];
 };
+
+static bool validCalibration(const CompassCalibration &candidate);
 
 static CompassCalibration calibration = {{-521.5f, 364.0f, 0}, {1.100f, 0.927f, 1}};
 static uint32_t calibrationStart, headingSample;
@@ -402,6 +448,35 @@ static bool calibrateAltitude()
 static float varioAltitude, verticalSpeed;
 static uint32_t altitudeSample;
 static bool altitudeReady, varioReady;
+static float fusedSpeed;
+static bool fusionReady;
+
+static void updateVarioFusion(uint32_t now)
+{
+    static uint32_t lastMs = 0;
+    const uint32_t elapsed = now - lastMs;
+    if (elapsed < 10) return;
+    lastMs = now;
+
+    if (!sensorOk || !accelerationValid || !varioReady || now - altitudeSample > 500)
+    {
+        fusionReady = false;
+        return;
+    }
+    if (!fusionReady || elapsed > 100)
+    {
+        fusedSpeed = verticalSpeed;
+        fusionReady = true;
+        return;
+    }
+
+    const float dt = elapsed * 0.001f;
+    // Predict with the IMU between pressure samples. Anchor the estimate to
+    // the barometer and limit the effect of sustained acceleration errors.
+    const float predicted = fusedSpeed + verticalAcceleration * dt;
+    const float correction = constrain(predicted - verticalSpeed, -1.5f, 1.5f);
+    fusedSpeed = verticalSpeed + correction * 0.7f / (0.7f + dt);
+}
 
 static void updateAltitude(uint32_t now)
 {
@@ -430,7 +505,7 @@ static void updateAltitude(uint32_t now)
         varioReady = true;
     }
     altitudeSample = now;
-    if (currentScreen != 2) return;
+    if (currentScreen != Altimeter) return;
 
     float altFt = altitude * 3.28084f;
 
@@ -457,9 +532,129 @@ static void updateAltitude(uint32_t now)
     {
         lastAltFt = altInt;
         char buf[12];
-        snprintf(buf, sizeof(buf), "%dft", altInt);
+        snprintf(buf, sizeof(buf), "%d ft", altInt);
         lv_label_set_text(ui_labelfeet, buf);
     }
+    const int meters = (int)lroundf(ft * 0.3048f);
+    if (meters != lastAltMeters)
+    {
+        lastAltMeters = meters;
+        char buf[12];
+        snprintf(buf, sizeof(buf), "%d m", meters);
+        lv_label_set_text(altitudeMeters, buf);
+    }
+}
+
+static lv_obj_t *instrumentLabel(lv_obj_t *screen, const char *text, int x, int y,
+                                 uint32_t color)
+{
+    lv_obj_t *label = lv_label_create(screen);
+    lv_label_set_text_static(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, x, y);
+    return label;
+}
+
+static void addBezel(lv_obj_t *screen)
+{
+    const uint32_t colors[] = {0x202326, 0x777b7c, 0x3b3e40};
+    for (int ring = 0; ring < 3; ++ring)
+    {
+        lv_obj_t *rim = lv_obj_create(screen);
+        lv_obj_remove_style_all(rim);
+        lv_obj_clear_flag(rim, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        const int diameter = 240 - ring * 4;
+        lv_obj_set_size(rim, diameter, diameter);
+        lv_obj_center(rim);
+        lv_obj_set_style_radius(rim, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_color(rim, lv_color_hex(colors[ring]), 0);
+        lv_obj_set_style_border_width(rim, 2, 0);
+        lv_obj_set_style_border_opa(rim, LV_OPA_COVER, 0);
+    }
+}
+
+static void drawVarioFace(lv_event_t *event)
+{
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
+    lv_draw_rect_dsc_t fill;
+    lv_draw_rect_dsc_init(&fill);
+    lv_draw_line_dsc_t stroke;
+    lv_draw_line_dsc_init(&stroke);
+    stroke.width = 1;
+    stroke.color = lv_color_hex(0xdfe6eb);
+    constexpr uint32_t climbColor = 0x72f233;
+    constexpr uint32_t sinkColor = 0xff815d;
+    const int speed = varioFaceValid ? varioFaceTenths : 0;
+    // Each segment represents 0.5 m/s and the scale saturates at +/-5 m/s.
+    const int segments = (abs(speed) + 2) / 5;
+    for (int half = -10; half <= 10; ++half)
+    {
+        const int y = 120 - half * 6;
+        const bool active = half != 0 && (half > 0) == (speed > 0) &&
+                            abs(half) <= segments;
+        fill.bg_color = lv_color_hex(half == 0 ? 0xa3adb5 :
+                                     active ? (speed > 0 ? climbColor : sinkColor) : 0x454d56);
+        const lv_area_t segment = {63, static_cast<lv_coord_t>(y - 1),
+                                   77, static_cast<lv_coord_t>(y + 2)};
+        lv_draw_rect(ctx, &fill, &segment);
+        if (half % 2 == 0)
+        {
+            const lv_point_t tickStart = {56, static_cast<lv_coord_t>(y)};
+            const lv_point_t tickEnd = {61, static_cast<lv_coord_t>(y)};
+            lv_draw_line(ctx, &stroke, &tickStart, &tickEnd);
+        }
+    }
+
+    if (speed != 0)
+    {
+        const lv_coord_t tip = speed > 0 ? 133 : 146;
+        const lv_coord_t base = speed > 0 ? 146 : 133;
+        const lv_point_t arrow[] = {{151, tip}, {143, base}, {159, base}};
+        fill.bg_color = lv_color_hex(speed > 0 ? climbColor : sinkColor);
+        lv_draw_triangle(ctx, &fill, arrow);
+    }
+
+    const lv_point_t wings[] = {{105, 157}, {151, 164}, {197, 157}};
+    fill.bg_color = lv_color_hex(0xdfe6eb);
+    lv_draw_triangle(ctx, &fill, wings);
+    const lv_area_t fuselage = {149, 159, 153, 170};
+    fill.radius = LV_RADIUS_CIRCLE;
+    lv_draw_rect(ctx, &fill, &fuselage);
+}
+
+static void drawCompassIndex(lv_event_t *event)
+{
+    lv_draw_rect_dsc_t fill;
+    lv_draw_rect_dsc_init(&fill);
+    fill.bg_color = lv_color_hex(0x72f233);
+    const lv_point_t pointer[] = {{112, 16}, {128, 16}, {120, 28}};
+    lv_draw_triangle(lv_event_get_draw_ctx(event), &fill, pointer);
+}
+
+static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent)
+{
+    lv_obj_t *screen = lv_obj_create(nullptr);
+    screens[index] = screen;
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x090e14), 0);
+    lv_obj_add_event_cb(screen, drawVarioFace, LV_EVENT_DRAW_MAIN_END, nullptr);
+    instrumentLabel(screen, name, 29, -63, accent);
+    static const char *const scale[] = {
+        "-5", "-4", "-3", "-2", "-1", "0", "+1", "+2", "+3", "+4", "+5"
+    };
+    for (int i = 0; i < 11; ++i)
+        instrumentLabel(screen, scale[i], -75, (5 - i) * 12, 0xdfe6eb);
+
+    lv_obj_t *value = instrumentLabel(screen, "--.-", 30, -32, 0xffffff);
+#if LV_FONT_MONTSERRAT_32
+    lv_obj_set_style_text_font(value, &lv_font_montserrat_32, 0);
+#else
+    lv_obj_set_style_text_font(value, &ui_font_Font2, 0);
+    lv_obj_set_style_transform_pivot_x(value, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(value, lv_pct(50), 0);
+    lv_obj_set_style_transform_zoom(value, 410, 0); // approximately 32 px
+#endif
+    instrumentLabel(screen, "m/s", 30, -7, 0xffffff);
+    return value;
 }
 
 void setup()
@@ -492,27 +687,33 @@ void setup()
     lv_indev_drv_register(&indev_drv);
 
     ui_init();
-    screens[0] = ui_Screen1;
-    screens[1] = ui_Screen2;
-    screens[2] = ui_Screen3;
+    screens[Horizon] = ui_Screen1;
+    screens[Compass] = ui_Screen2;
+    screens[Altimeter] = ui_Screen3;
+    attitudeReadout = instrumentLabel(ui_Screen1, "Attitude unavailable", 0, 81, 0x75d9ff);
+    lv_obj_set_style_bg_color(attitudeReadout, lv_color_hex(0x090e14), 0);
+    lv_obj_set_style_bg_opa(attitudeReadout, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_left(attitudeReadout, 5, 0);
+    lv_obj_set_style_pad_right(attitudeReadout, 5, 0);
+    instrumentLabel(ui_Screen3, "ALT", 0, -43, 0x75d9ff);
+    altitudeMeters = instrumentLabel(ui_Screen3, "---", 0, 57, 0x75d9ff);
+    lv_obj_add_flag(ui_Image2, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_align(ui_Label1, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_text_font(ui_Label1, &ui_font_Font2, 0);
+    lv_obj_set_style_transform_pivot_x(ui_Label1, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(ui_Label1, lv_pct(50), 0);
+    lv_obj_set_style_transform_zoom(ui_Label1, 384, 0); // 1.5x the 20 px font
+    lv_obj_add_event_cb(ui_Screen2, drawCompassIndex, LV_EVENT_DRAW_POST, nullptr);
     compassStatus = lv_label_create(ui_Screen2);
     lv_obj_set_style_text_color(compassStatus, lv_color_hex(0xffffff), 0);
     lv_label_set_text(compassStatus, "Hold to calibrate");
-    lv_obj_align(compassStatus, LV_ALIGN_BOTTOM_MID, 0, -28);
+    lv_obj_align(compassStatus, LV_ALIGN_CENTER, 0, 30);
     lv_label_set_text(ui_Label1, "---");
 
-    screens[3] = lv_obj_create(nullptr);
-    lv_obj_set_style_bg_color(screens[3], lv_color_hex(0x121820), 0);
-    lv_obj_set_style_text_color(screens[3], lv_color_hex(0xffffff), 0);
-    lv_obj_t *title = lv_label_create(screens[3]);
-    lv_label_set_text(title, "VARIOMETER");
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, -54);
-    varioValue = lv_label_create(screens[3]);
-    lv_label_set_text(varioValue, "--.-");
-    lv_obj_align(varioValue, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_t *units = lv_label_create(screens[3]);
-    lv_label_set_text(units, "m/s");
-    lv_obj_align(units, LV_ALIGN_CENTER, 0, 34);
+    baroValue = createVarioScreen(BaroVario, "BARO VARIO", 0x75d9ff);
+    fusedValue = createVarioScreen(FusedVario, "FUSED VARIO", 0xffc266);
+    fusionStatus = instrumentLabel(screens[FusedVario], "", 0, 73, 0xffffff);
+    for (lv_obj_t *screen : screens) addBezel(screen);
     setAttitude(0, 0);
     lv_img_set_angle(ui_needle, 0);
 
@@ -582,29 +783,64 @@ void loop()
 
     if (sensorOk) updateSensor();
     if (altOk) updateAltitude(now);
-    if (headingOk && currentScreen == 1) updateHeading(now);
+    updateVarioFusion(now);
+    if (headingOk && currentScreen == Compass) updateHeading(now);
 
-    if (currentScreen == 0 && now - lastUpdate >= 20)
+    if (currentScreen == Horizon && now - lastUpdate >= 20)
     {
         lastUpdate = now;
-        if (sensorOk) setAttitude(pitchDeg * PITCH_SIGN, rollDeg * ROLL_SIGN);
+        if (sensorOk)
+        {
+            const float pitch = pitchDeg * PITCH_SIGN;
+            const float roll = rollDeg * ROLL_SIGN;
+            setAttitude(pitch, roll);
+            char attitude[40];
+            snprintf(attitude, sizeof(attitude), "P %+.1f   R %+.1f", pitch, roll);
+            if (strcmp(lv_label_get_text(attitudeReadout), attitude) != 0)
+                lv_label_set_text(attitudeReadout, attitude);
+        }
     }
-    else if (currentScreen == 2 && (!altitudeReady || now - altitudeSample > 500))
+    else if (currentScreen == Altimeter && (!altitudeReady || now - altitudeSample > 500))
     {
-        lv_label_set_text_static(ui_labelfeet, "---");
+        if (!altReset)
+        {
+            lv_label_set_text_static(ui_labelfeet, "---");
+            lv_label_set_text_static(altitudeMeters, "---");
+        }
         altReset = true;
-        lastAltFt = -1;
+        lastAltFt = lastAltMeters = -1;
     }
-    else if (currentScreen == 3 && now - lastUpdate >= 100)
+    else if ((currentScreen == BaroVario || currentScreen == FusedVario) &&
+             now - lastUpdate >= 100)
     {
         lastUpdate = now;
-        if (varioReady && now - altitudeSample <= 500)
+        const bool onFusedScreen = currentScreen == FusedVario;
+        const bool baroAvailable = varioReady && now - altitudeSample <= 500;
+        lv_obj_t *valueLabel = onFusedScreen ? fusedValue : baroValue;
+        const float speed = onFusedScreen && fusionReady ? fusedSpeed : verticalSpeed;
+        const int tenths = baroAvailable ? lroundf(speed * 10.0f) : 0;
+        if (varioFaceValid != baroAvailable || varioFaceTenths != tenths)
+        {
+            varioFaceValid = baroAvailable;
+            varioFaceTenths = tenths;
+            lv_obj_invalidate(screens[currentScreen]);
+        }
+        if (onFusedScreen)
+        {
+            const char *status = !baroAvailable ? "Data unavailable" :
+                                 fusionReady ? "Corregida" : "Baro";
+            if (strcmp(lv_label_get_text(fusionStatus), status) != 0)
+                lv_label_set_text_static(fusionStatus, status);
+        }
+        if (baroAvailable)
         {
             char value[16];
-            snprintf(value, sizeof(value), "%+.1f", fabsf(verticalSpeed) < 0.05f ? 0.0f : verticalSpeed);
-            lv_label_set_text(varioValue, value);
+            snprintf(value, sizeof(value), "%+.1f", tenths / 10.0f);
+            if (strcmp(lv_label_get_text(valueLabel), value) != 0)
+                lv_label_set_text(valueLabel, value);
         }
-        else lv_label_set_text(varioValue, "--.-");
+        else if (strcmp(lv_label_get_text(valueLabel), "--.-") != 0)
+            lv_label_set_text_static(valueLabel, "--.-");
     }
     static uint32_t lastPrint = 0;
     if (sensorOk && now - lastPrint >= 100)
