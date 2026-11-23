@@ -1,5 +1,5 @@
 // Artificial Horizon Indicator using ESP32S3 and MPU6050 with GC9A01 Round Display
-// Screens: horizon, heading, altitude, barometric vario and IMU-assisted vario
+// Screens: horizon, heading, altitude, barometric vario, IMU-assisted vario and sound vario
 // Button on GPIO 6 (to GND, INPUT_PULLUP) cycles the screens
 // An open source project by LazyDays Creation https://www.facebook.com/lazydayyt
 
@@ -7,6 +7,7 @@
 #include <lvgl.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include <esp_arduino_version.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_QMC5883P.h>
@@ -27,6 +28,7 @@ extern "C"
 #define PIN_SCL 3
 #define PIN_SDA 4
 #define PIN_BTN 6 // Screen button (to GND)
+#define PIN_BUZZER 5 // Passive piezo or buzzer driver input
 
 // ---------------- Display (GC9A01, config in LGFX_GC9A01.hpp) ----------------
 LGFX display;
@@ -192,10 +194,11 @@ static void updateSensor()
 }
 
 // ---------------- Screens + button ----------------
-enum Screen : uint8_t { Horizon, Compass, Altimeter, BaroVario, FusedVario, ScreenCount };
+enum Screen : uint8_t { Horizon, Compass, Altimeter, BaroVario, FusedVario, SoundVario, ScreenCount };
 static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent);
 static lv_obj_t *screens[ScreenCount];
 static lv_obj_t *baroValue, *fusedValue, *fusionStatus, *compassStatus;
+static lv_obj_t *soundValue, *soundStatus;
 static lv_obj_t *attitudeReadout, *altitudeMeters;
 static bool varioFaceValid;
 static int varioFaceTenths;
@@ -230,6 +233,11 @@ static void nextScreen()
     {
         lv_label_set_text_static(fusedValue, "--.-");
         lv_label_set_text_static(fusionStatus, "");
+    }
+    if (currentScreen == SoundVario)
+    {
+        lv_label_set_text_static(soundValue, "--.-");
+        lv_label_set_text_static(soundStatus, "");
     }
     varioFaceValid = false;
     lv_scr_load(screens[currentScreen]);
@@ -450,6 +458,62 @@ static uint32_t altitudeSample;
 static bool altitudeReady, varioReady;
 static float fusedSpeed;
 static bool fusionReady;
+
+static constexpr float AUDIO_CLIMB_START = 0.3f;
+static constexpr float AUDIO_SINK_START = -2.0f;
+static bool buzzerReady;
+static constexpr uint8_t BUZZER_CHANNEL = 0; // Arduino-ESP32 2.x
+
+static void initBuzzer()
+{
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    buzzerReady = ledcAttach(PIN_BUZZER, 1000, 10);
+#else
+    buzzerReady = ledcSetup(BUZZER_CHANNEL, 1000, 10) > 0;
+    if (buzzerReady) ledcAttachPin(PIN_BUZZER, BUZZER_CHANNEL);
+#endif
+}
+
+static const char *updateSoundVario(uint32_t now, bool available, float speed)
+{
+    static uint32_t pulseStart;
+    static bool climbing;
+    static unsigned lastHz;
+    unsigned hz = 0;
+    const char *status = "";
+    const bool listening = currentScreen == SoundVario && available && buzzerReady;
+    const bool climb = listening && speed >= AUDIO_CLIMB_START;
+    if (climb)
+    {
+        // Faster and higher-pitched pulses for stronger climb.
+        const float rate = constrain(speed, AUDIO_CLIMB_START, 5.0f);
+        const uint32_t period = (uint32_t)(680.0f - 104.0f * rate);
+        if (!climbing || now - pulseStart >= period) pulseStart = now;
+        if (now - pulseStart < period / 3) hz = (unsigned)(850.0f + rate * 230.0f);
+        status = "Climb tone";
+    }
+    else if (listening && speed <= AUDIO_SINK_START)
+    {
+        hz = 420;
+        status = "Sink tone";
+    }
+    else if (currentScreen == SoundVario)
+    {
+        status = !available ? "Data unavailable" : !buzzerReady ? "Buzzer unavailable" : "Quiet";
+    }
+    climbing = climb;
+
+    if (hz != lastHz)
+    {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+        ledcWriteTone(PIN_BUZZER, hz);
+#else
+        ledcWriteTone(BUZZER_CHANNEL, hz);
+#endif
+        lastHz = hz;
+    }
+    return status;
+}
 
 static void updateVarioFusion(uint32_t now)
 {
@@ -713,11 +777,14 @@ void setup()
     baroValue = createVarioScreen(BaroVario, "BARO VARIO", 0x75d9ff);
     fusedValue = createVarioScreen(FusedVario, "FUSED VARIO", 0xffc266);
     fusionStatus = instrumentLabel(screens[FusedVario], "", 0, 73, 0xffffff);
+    soundValue = createVarioScreen(SoundVario, "SOUND VARIO", 0x9be66f);
+    soundStatus = instrumentLabel(screens[SoundVario], "", 0, 73, 0xffffff);
     for (lv_obj_t *screen : screens) addBezel(screen);
     setAttitude(0, 0);
     lv_img_set_angle(ui_needle, 0);
 
     pinMode(PIN_BTN, INPUT_PULLUP);
+    initBuzzer();
 
     Wire.setPins(PIN_SDA, PIN_SCL);
     if (mpu.begin())
@@ -784,6 +851,9 @@ void loop()
     if (sensorOk) updateSensor();
     if (altOk) updateAltitude(now);
     updateVarioFusion(now);
+    const bool baroAvailable = varioReady && now - altitudeSample <= 500;
+    const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
+    const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
     if (headingOk && currentScreen == Compass) updateHeading(now);
 
     if (currentScreen == Horizon && now - lastUpdate >= 20)
@@ -810,14 +880,13 @@ void loop()
         altReset = true;
         lastAltFt = lastAltMeters = -1;
     }
-    else if ((currentScreen == BaroVario || currentScreen == FusedVario) &&
+    else if ((currentScreen == BaroVario || currentScreen == FusedVario || currentScreen == SoundVario) &&
              now - lastUpdate >= 100)
     {
         lastUpdate = now;
-        const bool onFusedScreen = currentScreen == FusedVario;
-        const bool baroAvailable = varioReady && now - altitudeSample <= 500;
-        lv_obj_t *valueLabel = onFusedScreen ? fusedValue : baroValue;
-        const float speed = onFusedScreen && fusionReady ? fusedSpeed : verticalSpeed;
+        const bool baroOnly = currentScreen == BaroVario;
+        lv_obj_t *valueLabel = baroOnly ? baroValue : currentScreen == FusedVario ? fusedValue : soundValue;
+        const float speed = baroOnly ? verticalSpeed : assistedSpeed;
         const int tenths = baroAvailable ? lroundf(speed * 10.0f) : 0;
         if (varioFaceValid != baroAvailable || varioFaceTenths != tenths)
         {
@@ -825,13 +894,15 @@ void loop()
             varioFaceTenths = tenths;
             lv_obj_invalidate(screens[currentScreen]);
         }
-        if (onFusedScreen)
+        if (currentScreen == FusedVario)
         {
             const char *status = !baroAvailable ? "Data unavailable" :
                                  fusionReady ? "Corregida" : "Baro";
             if (strcmp(lv_label_get_text(fusionStatus), status) != 0)
                 lv_label_set_text_static(fusionStatus, status);
         }
+        if (currentScreen == SoundVario && strcmp(lv_label_get_text(soundStatus), audioStatus) != 0)
+            lv_label_set_text_static(soundStatus, audioStatus);
         if (baroAvailable)
         {
             char value[16];
