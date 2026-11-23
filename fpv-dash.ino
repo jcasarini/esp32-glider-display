@@ -1,11 +1,12 @@
 // Artificial Horizon Indicator using ESP32S3 and MPU6050 with GC9A01 Round Display
-// Screen 1: artificial horizon (MPU6050) | Screen 2: heading (QMC5883P) | Screen 3: altitude (BMP280)
+// Screens: horizon (MPU6050), heading (QMC5883P), altitude and vertical speed (BMP280)
 // Button on GPIO 6 (to GND, INPUT_PULLUP) cycles the screens
 // An open source project by LazyDays Creation https://www.facebook.com/lazydayyt
 
 #include <Arduino.h>
 #include <lvgl.h>
 #include <Wire.h>
+#include <Preferences.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_QMC5883P.h>
@@ -166,7 +167,10 @@ static void updateSensor()
 }
 
 // ---------------- Screens + button ----------------
-static lv_obj_t *screens[3];
+static lv_obj_t *screens[4];
+static lv_obj_t *varioValue, *compassStatus;
+static bool collecting = false;
+static void compassHold(uint32_t now);
 static uint8_t currentScreen = 0;
 static bool headingReset = true; // re-seed heading filter when screen 2 is entered
 static bool altReset = true;     // re-seed altitude filter when screen 3 is entered
@@ -176,22 +180,41 @@ static int lastNeedle = -1;
 
 static void nextScreen()
 {
-    currentScreen = (currentScreen + 1) % 3;
-    if (currentScreen == 1) { headingReset = true; lastHeadingDeg = -1; }
+    currentScreen = (currentScreen + 1) % 4;
+    if (currentScreen == 1)
+    {
+        headingReset = true;
+        lastHeadingDeg = -1;
+        lv_label_set_text_static(ui_Label1, "---");
+    }
     if (currentScreen == 2) { altReset = true; lastAltFt = -1; lastNeedle = -1; }
     lv_scr_load(screens[currentScreen]);
 }
 
 static void handleButton(uint32_t now)
 {
-    static bool lastState = HIGH;
-    static uint32_t lastChange = 0;
-    bool s = digitalRead(PIN_BTN);
-    if (s != lastState && now - lastChange > 30)
+    static bool raw = HIGH, stable = HIGH, held = false;
+    static uint32_t changed = 0, pressed = 0;
+    bool reading = digitalRead(PIN_BTN);
+    if (reading != raw)
     {
-        lastChange = now;
-        lastState = s;
-        if (s == LOW) nextScreen();
+        raw = reading;
+        changed = now;
+    }
+    if (raw != stable && now - changed >= 30)
+    {
+        stable = raw;
+        if (stable == LOW)
+        {
+            pressed = now;
+            held = false;
+        }
+        else if (!held && !collecting) nextScreen();
+    }
+    if (stable == LOW && !held && currentScreen == 1 && now - pressed >= 1200)
+    {
+        held = true;
+        compassHold(now);
     }
 }
 
@@ -199,16 +222,85 @@ static void handleButton(uint32_t now)
 Adafruit_QMC5883P qmc;
 static bool headingOk = false;
 
-// Calibration values
-float Xoffset = -521.5;
-float Yoffset = 364.0;
-//float Zoffset = -1170.5;
+struct CompassCalibration
+{
+    float offset[3];
+    float scale[3];
+};
 
-float Xscale = 1.100;
-float Yscale = 0.927;
-//float Zscale = 0.988;
+static CompassCalibration calibration = {{-521.5f, 364.0f, 0}, {1.100f, 0.927f, 1}};
+static uint32_t calibrationStart, headingSample;
+static int16_t minimum[3], maximum[3];
+static unsigned samples;
 
-static float headingOffset = 0.0f;
+static bool validCalibration(const CompassCalibration &candidate)
+{
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!isfinite(candidate.offset[axis]) || fabsf(candidate.offset[axis]) > 32768 ||
+            !isfinite(candidate.scale[axis]) || candidate.scale[axis] < 0.25f ||
+            candidate.scale[axis] > 4.0f) return false;
+    }
+    return true;
+}
+
+static void loadCalibration()
+{
+    Preferences prefs;
+    CompassCalibration saved;
+    if (prefs.begin("compass", true) &&
+        prefs.getBytesLength("cal-v1") == sizeof(saved) &&
+        prefs.getBytes("cal-v1", &saved, sizeof(saved)) == sizeof(saved) &&
+        validCalibration(saved)) calibration = saved;
+}
+
+static void compassHold(uint32_t now)
+{
+    if (!headingOk) return;
+    collecting = !collecting;
+    headingReset = true;
+    lastHeadingDeg = -1;
+    if (collecting)
+    {
+        calibrationStart = now;
+        samples = 0;
+        lv_label_set_text(ui_Label1, "---");
+    }
+    lv_label_set_text(compassStatus, collecting ? "Rotate on all 3 axes" : "Calibration cancelled");
+}
+
+static void finishCalibration()
+{
+    collecting = false;
+    CompassCalibration candidate;
+    float spans[3];
+    float meanSpan = 0;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        spans[axis] = maximum[axis] - (float)minimum[axis];
+        meanSpan += spans[axis] / 3.0f;
+        candidate.offset[axis] = (maximum[axis] + (float)minimum[axis]) / 2.0f;
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (samples < 100 || spans[axis] < 100 || spans[axis] < meanSpan * 0.5f)
+        {
+            lv_label_set_text(compassStatus, "Hold to retry");
+            return;
+        }
+        candidate.scale[axis] = meanSpan / spans[axis];
+    }
+    Preferences prefs;
+    if (!validCalibration(candidate) || !prefs.begin("compass", false) ||
+        prefs.putBytes("cal-v1", &candidate, sizeof(candidate)) != sizeof(candidate))
+    {
+        lv_label_set_text(compassStatus, "Calibration save failed");
+        return;
+    }
+    calibration = candidate;
+    headingReset = true;
+    lv_label_set_text(compassStatus, "Calibration saved");
+}
 
 static float filteredHeading = 0;
 static const float FILTER_ALPHA = 0.20f;
@@ -227,18 +319,34 @@ static void updateHeading(uint32_t now)
     if (now - lastMs < 20) return;
     lastMs = now;
 
-    int16_t x_raw, y_raw, z_raw;
-    if (!qmc.getRawMagnetic(&x_raw, &y_raw, &z_raw)) return;
+    if (collecting && now - calibrationStart >= 30000) finishCalibration();
+    int16_t raw[3];
+    if (!qmc.getRawMagnetic(&raw[0], &raw[1], &raw[2]))
+    {
+        if (!collecting && now - headingSample > 500 && lastHeadingDeg != -1)
+        {
+            lv_label_set_text(ui_Label1, "---");
+            lastHeadingDeg = -1;
+            headingReset = true;
+        }
+        return;
+    }
+    headingSample = now;
+    if (collecting)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            if (samples == 0 || raw[axis] < minimum[axis]) minimum[axis] = raw[axis];
+            if (samples == 0 || raw[axis] > maximum[axis]) maximum[axis] = raw[axis];
+        }
+        ++samples;
+        return;
+    }
 
-    float x = (x_raw - Xoffset) * Xscale;
-    float y = (y_raw - Yoffset) * Yscale;
-    y = -y; // reverse Y axis, matching the original code
-
-    float heading = atan2f(y, x) * 180.0f / PI;
+    float x = (raw[0] - calibration.offset[0]) * calibration.scale[0];
+    float y = (raw[1] - calibration.offset[1]) * calibration.scale[1];
+    float heading = atan2f(-y, x) * RAD_TO_DEG;
     if (heading < 0) heading += 360.0f;
-    heading += headingOffset;
-    if (heading >= 360) heading -= 360;
-    if (heading < 0) heading += 360;
 
     if (headingReset)
     {
@@ -272,17 +380,28 @@ static bool altOk = false;
 static float pressureZero = 1013.25f; // hPa, set at startup
 static float filteredAltFt = 0;
 
-static void calibrateAltitude()
+static bool calibrateAltitude()
 {
     const int N = 40;
     float sum = 0;
+    unsigned valid = 0;
     for (int i = 0; i < N; i++)
     {
-        sum += bmp.readPressure() / 100.0f;
+        float pressure = bmp.readPressure() / 100.0f;
+        if (isfinite(pressure) && pressure >= 300 && pressure <= 1100)
+        {
+            sum += pressure;
+            ++valid;
+        }
         delay(25);
     }
-    pressureZero = sum / N;
+    if (valid > 0) pressureZero = sum / valid;
+    return valid > 0;
 }
+
+static float varioAltitude, verticalSpeed;
+static uint32_t altitudeSample;
+static bool altitudeReady, varioReady;
 
 static void updateAltitude(uint32_t now)
 {
@@ -290,8 +409,30 @@ static void updateAltitude(uint32_t now)
     if (now - lastMs < 50) return;
     lastMs = now;
 
-    float p = bmp.readPressure() / 100.0f; // hPa
-    float altFt = 44330.0f * (1.0f - powf(p / pressureZero, 0.1903f)) * 3.28084f;
+    float p = bmp.readPressure() / 100.0f;
+    if (!isfinite(p) || p < 300 || p > 1100) return;
+
+    float altitude = 44330.0f * (1.0f - powf(p / pressureZero, 0.1903f));
+    uint32_t elapsed = now - altitudeSample;
+    if (!altitudeReady || elapsed > 500)
+    {
+        varioAltitude = altitude;
+        verticalSpeed = 0;
+        altitudeReady = true;
+        varioReady = false;
+    }
+    else
+    {
+        float dt = elapsed * 0.001f;
+        float change = (altitude - varioAltitude) * dt / (0.35f + dt);
+        varioAltitude += change;
+        verticalSpeed += (change / dt - verticalSpeed) * dt / (0.65f + dt);
+        varioReady = true;
+    }
+    altitudeSample = now;
+    if (currentScreen != 2) return;
+
+    float altFt = altitude * 3.28084f;
 
     if (altReset)
     {
@@ -354,6 +495,24 @@ void setup()
     screens[0] = ui_Screen1;
     screens[1] = ui_Screen2;
     screens[2] = ui_Screen3;
+    compassStatus = lv_label_create(ui_Screen2);
+    lv_obj_set_style_text_color(compassStatus, lv_color_hex(0xffffff), 0);
+    lv_label_set_text(compassStatus, "Hold to calibrate");
+    lv_obj_align(compassStatus, LV_ALIGN_BOTTOM_MID, 0, -28);
+    lv_label_set_text(ui_Label1, "---");
+
+    screens[3] = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(screens[3], lv_color_hex(0x121820), 0);
+    lv_obj_set_style_text_color(screens[3], lv_color_hex(0xffffff), 0);
+    lv_obj_t *title = lv_label_create(screens[3]);
+    lv_label_set_text(title, "VARIOMETER");
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -54);
+    varioValue = lv_label_create(screens[3]);
+    lv_label_set_text(varioValue, "--.-");
+    lv_obj_align(varioValue, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_t *units = lv_label_create(screens[3]);
+    lv_label_set_text(units, "m/s");
+    lv_obj_align(units, LV_ALIGN_CENTER, 0, 34);
     setAttitude(0, 0);
     lv_img_set_angle(ui_needle, 0);
 
@@ -382,10 +541,12 @@ void setup()
         qmc.setOSR(QMC5883P_OSR_8);
         qmc.setRange(QMC5883P_RANGE_8G);
         headingOk = true;
+        loadCalibration();
     }
     else
     {
         Serial.println("QMC5883P not found!");
+        lv_label_set_text(compassStatus, "Compass unavailable");
     }
 
     if (bmp.begin(0x76) || bmp.begin(0x77))
@@ -396,8 +557,7 @@ void setup()
                         Adafruit_BMP280::FILTER_X16,
                         Adafruit_BMP280::STANDBY_MS_1);
         delay(100);
-        calibrateAltitude(); // startup pressure = 0 ft
-        altOk = true;
+        altOk = calibrateAltitude(); // startup pressure = 0 ft
     }
     else
     {
@@ -420,22 +580,33 @@ void loop()
 
     handleButton(now);
 
-    if (sensorOk) updateSensor(); // attitude filter always runs
+    if (sensorOk) updateSensor();
+    if (altOk) updateAltitude(now);
+    if (headingOk && currentScreen == 1) updateHeading(now);
 
     if (currentScreen == 0 && now - lastUpdate >= 20)
     {
         lastUpdate = now;
         if (sensorOk) setAttitude(pitchDeg * PITCH_SIGN, rollDeg * ROLL_SIGN);
     }
-    else if (currentScreen == 1 && headingOk)
+    else if (currentScreen == 2 && (!altitudeReady || now - altitudeSample > 500))
     {
-        updateHeading(now);
+        lv_label_set_text_static(ui_labelfeet, "---");
+        altReset = true;
+        lastAltFt = -1;
     }
-    else if (currentScreen == 2 && altOk)
+    else if (currentScreen == 3 && now - lastUpdate >= 100)
     {
-        updateAltitude(now);
+        lastUpdate = now;
+        if (varioReady && now - altitudeSample <= 500)
+        {
+            char value[16];
+            snprintf(value, sizeof(value), "%+.1f", fabsf(verticalSpeed) < 0.05f ? 0.0f : verticalSpeed);
+            lv_label_set_text(varioValue, value);
+        }
+        else lv_label_set_text(varioValue, "--.-");
     }
-        static uint32_t lastPrint = 0; // Serial debug
+    static uint32_t lastPrint = 0;
     if (sensorOk && now - lastPrint >= 100)
     {
         lastPrint = now;
