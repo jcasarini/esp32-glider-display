@@ -1,6 +1,6 @@
 // Artificial Horizon Indicator using ESP32S3 and MPU6050 with GC9A01 Round Display
 // Screens: horizon, heading, altitude, barometric vario, IMU-assisted vario and sound vario
-// XIAO ESP32S3 Plus button on D0 (to GND, INPUT_PULLUP) cycles the screens
+// XIAO ESP32S3 Plus button on D9 (to GND, INPUT_PULLUP) cycles the screens
 // An open source project by LazyDays Creation https://www.facebook.com/lazydayyt
 
 #include <Arduino.h>
@@ -24,10 +24,9 @@ extern "C"
 #include "ui_Screen3.h"
 }
 
-#define PIN_BL     8 // XIAO D9, optional display backlight enable
 #define PIN_SCL    6 // XIAO D5
 #define PIN_SDA    5 // XIAO D4
-#define PIN_BTN    1 // XIAO D0, momentary switch to GND
+#define PIN_BTN    8 // XIAO D9, momentary switch to GND
 #define PIN_BUZZER 2 // XIAO D1, passive piezo or buzzer driver input
 
 // ---------------- Display (GC9A01, config in LGFX_GC9A01.hpp) ----------------
@@ -35,10 +34,13 @@ LGFX display;
 
 static const uint16_t screenWidth = 240;
 static const uint16_t screenHeight = 240;
+static constexpr uint16_t DRAW_BUFFER_ROWS = 40;
+static constexpr uint32_t DISPLAY_REFRESH_MS = 16;
+static constexpr uint32_t VARIO_REDRAW_MS = 50;
 
 static lv_disp_draw_buf_t draw_buf;
-static lv_color_t buf1[screenWidth * 20];
-static lv_color_t buf2[screenWidth * 20];
+static lv_color_t buf1[screenWidth * DRAW_BUFFER_ROWS];
+static lv_color_t buf2[screenWidth * DRAW_BUFFER_ROWS];
 
 void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p)
 {
@@ -106,49 +108,129 @@ static const float PITCH_SIGN = -1.0f;
 static const float ALPHA = 0.98f; // complementary filter: gyro weight (higher = smoother, slower drift correction)
 
 Adafruit_MPU6050 mpu;
+static constexpr bool ALLOW_IMU_0X72_BENCH = true;
+static bool benchImu;
 static bool sensorOk = false;
 static float gyroBiasX = 0, gyroBiasY = 0; // rad/s
-static float rollOffset = 0, pitchOffset = 0; // accel angle offsets from startup calibration
+struct ImuVector { float x, y, z; };
+static float dot(const ImuVector &a, const ImuVector &b);
+static ImuVector cross(const ImuVector &a, const ImuVector &b);
+static ImuVector unit(const ImuVector &v);
+static ImuVector forwardAxis, leftAxis, upAxis;
 static float rollDeg = 0, pitchDeg = 0;
 static float gravityReference = 9.80665f;
 static float verticalAcceleration;
 static bool accelerationValid;
 
-static void accelAngles(const sensors_event_t &a, float &roll, float &pitch)
+static bool readImuRegisters(uint8_t reg, uint8_t *data, size_t count)
 {
-    float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
-    roll = atan2f(ay, az) * RAD_TO_DEG - rollOffset;
-    pitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG - pitchOffset;
+    Wire.beginTransmission(MPU6050_I2CADDR_DEFAULT);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 ||
+        Wire.requestFrom((uint8_t)MPU6050_I2CADDR_DEFAULT, count) != count) return false;
+    for (size_t i = 0; i < count; ++i) data[i] = Wire.read();
+    return true;
 }
 
-// Keep the board still: averages gyro bias and sets the starting angles from gravity
-static void calibrateSensor()
+static bool configureBenchImu()
+{
+    // MPU6050-style register layout, verified by the bench sketch on this module.
+    const uint8_t settings[][2] = {
+        {MPU6050_PWR_MGMT_1, 0x01}, // Wake and use gyro PLL
+        {MPU6050_CONFIG, 0x03},     // 44 Hz accelerometer bandwidth
+        {MPU6050_GYRO_CONFIG, 0x08}, // +/-500 deg/s
+        {MPU6050_ACCEL_CONFIG, 0x00}, // +/-2 g
+        {MPU6050_SMPLRT_DIV, 0x00}
+    };
+    for (const auto &setting : settings)
+    {
+        Wire.beginTransmission(MPU6050_I2CADDR_DEFAULT);
+        Wire.write(setting[0]);
+        Wire.write(setting[1]);
+        if (Wire.endTransmission() != 0) return false;
+        uint8_t value;
+        if (!readImuRegisters(setting[0], &value, 1) || value != setting[1]) return false;
+    }
+    return true;
+}
+
+static bool readMotion(sensors_event_t &a, sensors_event_t &g)
+{
+    if (!benchImu)
+    {
+        sensors_event_t temperature;
+        return mpu.getEvent(&a, &g, &temperature);
+    }
+
+    uint8_t raw[14];
+    if (!readImuRegisters(MPU6050_ACCEL_OUT, raw, sizeof(raw))) return false;
+    int16_t values[7];
+    for (size_t i = 0; i < 7; ++i)
+        values[i] = static_cast<int16_t>((uint16_t(raw[2 * i]) << 8) | raw[2 * i + 1]);
+    const float accelScale = 9.80665f / 16384.0f;
+    const float gyroScale = DEG_TO_RAD / 65.5f;
+    a.acceleration.x = values[0] * accelScale;
+    a.acceleration.y = values[1] * accelScale;
+    a.acceleration.z = values[2] * accelScale;
+    g.gyro.x = values[4] * gyroScale;
+    g.gyro.y = values[5] * gyroScale;
+    g.gyro.z = values[6] * gyroScale;
+    return true;
+}
+
+static float dot(const ImuVector &a, const ImuVector &b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static ImuVector cross(const ImuVector &a, const ImuVector &b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+static ImuVector unit(const ImuVector &v)
+{
+    const float length = sqrtf(dot(v, v));
+    return {v.x / length, v.y / length, v.z / length};
+}
+
+// Use gravity at startup to define up, including when the sensor PCB is vertical.
+static bool calibrateSensor()
 {
     const int N = 200;
-    float sgx = 0, sgy = 0, sr = 0, sp = 0, gravitySum = 0;
+    int valid = 0;
+    ImuVector accelSum{}, gyroSum{};
     for (int i = 0; i < N; i++)
     {
-        sensors_event_t a, g, t;
-        mpu.getEvent(&a, &g, &t);
-        float r, p;
-        accelAngles(a, r, p);
-        sgx += g.gyro.x;
-        sgy += g.gyro.y;
-        const float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
-        gravitySum += sqrtf(ax * ax + ay * ay + az * az);
-        sr += r;
-        sp += p;
+        sensors_event_t a, g;
         delay(5);
+        if (!readMotion(a, g)) continue;
+        accelSum.x += a.acceleration.x;
+        accelSum.y += a.acceleration.y;
+        accelSum.z += a.acceleration.z;
+        gyroSum.x += g.gyro.x;
+        gyroSum.y += g.gyro.y;
+        gyroSum.z += g.gyro.z;
+        ++valid;
     }
-    const float measuredGravity = gravitySum / N;
-    if (measuredGravity >= 9.0f && measuredGravity <= 10.6f)
-        gravityReference = measuredGravity;
-    gyroBiasX = sgx / N;
-    gyroBiasY = sgy / N;
-    rollOffset = sr / N;   // whatever the board reads at boot becomes "zero"
-    pitchOffset = sp / N;
+    if (valid < 150) return false;
+    const float measuredGravity = sqrtf(dot(accelSum, accelSum)) / valid;
+    if (!isfinite(measuredGravity) || measuredGravity < 9.0f || measuredGravity > 10.6f)
+        return false;
+    gravityReference = measuredGravity;
+    upAxis = unit(accelSum);
+
+    // Upright: the component face looks toward the pilot, so forward is into the PCB.
+    // Flat: retain the original sensor X direction as forward.
+    const ImuVector mountingForward = fabsf(upAxis.z) < 0.7071f
+        ? ImuVector{0, 0, -1} : ImuVector{1, 0, 0};
+    leftAxis = unit(cross(upAxis, mountingForward));
+    forwardAxis = cross(leftAxis, upAxis);
+    gyroBiasX = dot(gyroSum, forwardAxis) / valid;
+    gyroBiasY = dot(gyroSum, leftAxis) / valid;
     rollDeg = 0;
     pitchDeg = 0;
+    return true;
 }
 
 // ~100 Hz, non-blocking
@@ -164,27 +246,29 @@ static void updateSensor()
     const bool timely = dt <= 0.1f;
     if (!timely) dt = 0.1f;
 
-    sensors_event_t a, g, t;
-    if (!mpu.getEvent(&a, &g, &t))
+    sensors_event_t a, g;
+    if (!readMotion(a, g))
     {
         accelerationValid = false;
         return;
     }
 
-    float accRoll, accPitch;
-    accelAngles(a, accRoll, accPitch);
-
-    float gx = (g.gyro.x - gyroBiasX) * RAD_TO_DEG; // roll rate
-    float gy = (g.gyro.y - gyroBiasY) * RAD_TO_DEG; // pitch rate
+    const ImuVector rawAccel{a.acceleration.x, a.acceleration.y, a.acceleration.z};
+    const ImuVector rawGyro{g.gyro.x, g.gyro.y, g.gyro.z};
+    const float ax = dot(rawAccel, forwardAxis);
+    const float ay = dot(rawAccel, leftAxis);
+    const float az = dot(rawAccel, upAxis);
+    const float accRoll = atan2f(ay, az) * RAD_TO_DEG;
+    const float accPitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+    const float gx = (dot(rawGyro, forwardAxis) - gyroBiasX) * RAD_TO_DEG;
+    const float gy = (dot(rawGyro, leftAxis) - gyroBiasY) * RAD_TO_DEG;
 
     rollDeg = ALPHA * (rollDeg + gx * dt) + (1.0f - ALPHA) * accRoll;
     pitchDeg = ALPHA * (pitchDeg + gy * dt) + (1.0f - ALPHA) * accPitch;
 
-    // Restore the startup angles removed from the display's attitude zero.
-    // The resulting gravity projection uses MPU axes, not display signs.
-    const float roll = (rollDeg + rollOffset) * DEG_TO_RAD;
-    const float pitch = (pitchDeg + pitchOffset) * DEG_TO_RAD;
-    const float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
+    // Use the same mounting frame for the variometer's gravity projection.
+    const float roll = rollDeg * DEG_TO_RAD;
+    const float pitch = pitchDeg * DEG_TO_RAD;
     const float cp = cosf(pitch);
     const float up = -ax * sinf(pitch) + ay * sinf(roll) * cp + az * cosf(roll) * cp;
     verticalAcceleration = up - gravityReference;
@@ -256,6 +340,7 @@ static void handleButton(uint32_t now)
     if (raw != stable && now - changed >= 30)
     {
         stable = raw;
+        Serial.println(stable == LOW ? "D9: pressed" : "D9: released");
         if (stable == LOW)
         {
             pressed = now;
@@ -715,9 +800,6 @@ static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t acce
     lv_obj_set_style_text_font(value, &lv_font_montserrat_32, 0);
 #else
     lv_obj_set_style_text_font(value, &ui_font_Font2, 0);
-    lv_obj_set_style_transform_pivot_x(value, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(value, lv_pct(50), 0);
-    lv_obj_set_style_transform_zoom(value, 410, 0); // approximately 32 px
 #endif
     instrumentLabel(screen, "m/s", 30, -7, 0xffffff);
     return value;
@@ -728,15 +810,12 @@ void setup()
     Serial.begin(115200);
     delay(500);
 
-    pinMode(PIN_BL, OUTPUT);
-    digitalWrite(PIN_BL, HIGH);
-
     display.init();
-    display.setRotation(1);
+    display.setRotation(0);
     display.setSwapBytes(true);
 
     lv_init();
-    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, screenWidth * 20);
+    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, screenWidth * DRAW_BUFFER_ROWS);
 
     static lv_disp_drv_t disp_drv;
     lv_disp_drv_init(&disp_drv);
@@ -744,7 +823,12 @@ void setup()
     disp_drv.ver_res = screenHeight;
     disp_drv.flush_cb = my_disp_flush;
     disp_drv.draw_buf = &draw_buf;
-    lv_disp_drv_register(&disp_drv);
+    lv_disp_t *lvDisplay = lv_disp_drv_register(&disp_drv);
+    if (lvDisplay)
+    {
+        lv_timer_t *refreshTimer = _lv_disp_get_refr_timer(lvDisplay);
+        if (refreshTimer) lv_timer_set_period(refreshTimer, DISPLAY_REFRESH_MS);
+    }
 
     static lv_indev_drv_t indev_drv;
     lv_indev_drv_init(&indev_drv);
@@ -788,23 +872,37 @@ void setup()
     pinMode(PIN_BTN, INPUT_PULLUP);
     initBuzzer();
 
-    Wire.setPins(PIN_SDA, PIN_SCL);
-    if (mpu.begin())
+    const bool i2cReady = Wire.begin(PIN_SDA, PIN_SCL, 100000);
+    Wire.setTimeOut(20);
+    if (!i2cReady) Serial.println("I2C initialization failed");
+    uint8_t imuId = 0;
+    const bool imuIdentified = i2cReady && readImuRegisters(MPU6050_WHO_AM_I, &imuId, 1);
+    bool imuConfigured = false;
+    if (imuIdentified && imuId == MPU6050_DEVICE_ID && mpu.begin())
     {
-        Wire.setClock(400000);
         mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
         mpu.setGyroRange(MPU6050_RANGE_500_DEG);
         mpu.setFilterBandwidth(MPU6050_BAND_44_HZ);
-        delay(100);
-        calibrateSensor(); // keep the board still for ~1 s
-        sensorOk = true;
+        imuConfigured = true;
     }
-    else
+    else if (imuIdentified && imuId == 0x72 && ALLOW_IMU_0X72_BENCH)
     {
-        Serial.println("MPU6050 not found!");
+        benchImu = imuConfigured = configureBenchImu();
+        if (benchImu) Serial.println("IMU 0x72: experimental bench mode");
     }
+    if (imuConfigured)
+    {
+        delay(100);
+        sensorOk = calibrateSensor(); // Keep the board level and still at startup.
+        if (!sensorOk) Serial.println("IMU startup calibration failed");
+    }
+    else if (imuIdentified)
+    {
+        Serial.printf("IMU initialization failed, WHO_AM_I: 0x%02X\n", static_cast<unsigned>(imuId));
+    }
+    else Serial.println("MPU6050 WHO_AM_I: read failed");
 
-    if (qmc.begin())
+    if (i2cReady && qmc.begin())
     {
         qmc.setMode(QMC5883P_MODE_CONTINUOUS);
         qmc.setODR(QMC5883P_ODR_100HZ);
@@ -819,7 +917,7 @@ void setup()
         lv_label_set_text(compassStatus, "Compass unavailable");
     }
 
-    if (bmp.begin(0x76) || bmp.begin(0x77))
+    if (i2cReady && (bmp.begin(0x76) || bmp.begin(0x77)))
     {
         bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
                         Adafruit_BMP280::SAMPLING_X2,
@@ -858,7 +956,7 @@ void loop()
     const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
     if (headingOk && currentScreen == Compass) updateHeading(now);
 
-    if (currentScreen == Horizon && now - lastUpdate >= 20)
+    if (currentScreen == Horizon && now - lastUpdate >= DISPLAY_REFRESH_MS)
     {
         lastUpdate = now;
         if (sensorOk)
@@ -883,7 +981,7 @@ void loop()
         lastAltFt = lastAltMeters = -1;
     }
     else if ((currentScreen == BaroVario || currentScreen == FusedVario || currentScreen == SoundVario) &&
-             now - lastUpdate >= 100)
+             now - lastUpdate >= VARIO_REDRAW_MS)
     {
         lastUpdate = now;
         const bool baroOnly = currentScreen == BaroVario;
@@ -894,7 +992,11 @@ void loop()
         {
             varioFaceValid = baroAvailable;
             varioFaceTenths = tenths;
-            lv_obj_invalidate(screens[currentScreen]);
+            // The scale bars and direction arrow are the only custom graphics that change.
+            const lv_area_t segments = {63, 59, 77, 182};
+            const lv_area_t arrow = {142, 132, 160, 147};
+            lv_obj_invalidate_area(screens[currentScreen], &segments);
+            lv_obj_invalidate_area(screens[currentScreen], &arrow);
         }
         if (currentScreen == FusedVario)
         {
@@ -908,7 +1010,8 @@ void loop()
         if (baroAvailable)
         {
             char value[16];
-            snprintf(value, sizeof(value), "%+.1f", tenths / 10.0f);
+            snprintf(value, sizeof(value), "%c%d.%d", tenths < 0 ? '-' : '+',
+                     abs(tenths / 10), abs(tenths % 10));
             if (strcmp(lv_label_get_text(valueLabel), value) != 0)
                 lv_label_set_text(valueLabel, value);
         }
@@ -916,7 +1019,7 @@ void loop()
             lv_label_set_text_static(valueLabel, "--.-");
     }
     static uint32_t lastPrint = 0;
-    if (sensorOk && now - lastPrint >= 100)
+    if (sensorOk && now - lastPrint >= 500)
     {
         lastPrint = now;
         Serial.printf("pitch: %.1f  roll: %.1f\n", pitchDeg, rollDeg);
