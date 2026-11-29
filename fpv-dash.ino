@@ -5,6 +5,10 @@
 
 #include <Arduino.h>
 #include <lvgl.h>
+
+#if LVGL_VERSION_MAJOR != 9 || LVGL_VERSION_MINOR != 6
+#error "This sketch requires LVGL 9.6.x"
+#endif
 #include <Wire.h>
 #include <Preferences.h>
 #include <esp_arduino_version.h>
@@ -38,26 +42,17 @@ static constexpr uint16_t DRAW_BUFFER_ROWS = 40;
 static constexpr uint32_t DISPLAY_REFRESH_MS = 16;
 static constexpr uint32_t VARIO_REDRAW_MS = 50;
 
-static lv_disp_draw_buf_t draw_buf;
-static lv_color_t buf1[screenWidth * DRAW_BUFFER_ROWS];
-static lv_color_t buf2[screenWidth * DRAW_BUFFER_ROWS];
+alignas(4) static uint16_t buf1[screenWidth * DRAW_BUFFER_ROWS];
+alignas(4) static uint16_t buf2[screenWidth * DRAW_BUFFER_ROWS];
 
-void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p)
+static void flushDisplay(lv_display_t *disp, const lv_area_t *area, uint8_t *pixels)
 {
-    uint32_t w = area->x2 - area->x1 + 1;
-    uint32_t h = area->y2 - area->y1 + 1;
-
+    const int32_t width = area->x2 - area->x1 + 1;
+    const int32_t height = area->y2 - area->y1 + 1;
     display.startWrite();
-    display.setAddrWindow(area->x1, area->y1, w, h);
-    display.pushImage(area->x1, area->y1, w, h, (uint16_t *)&color_p->full);
+    display.pushImage(area->x1, area->y1, width, height, reinterpret_cast<uint16_t *>(pixels));
     display.endWrite();
-
-    lv_disp_flush_ready(disp);
-}
-
-void my_touchpad_read(lv_indev_drv_t *indev, lv_indev_data_t *data)
-{
-    data->state = LV_INDEV_STATE_RELEASED;
+    lv_display_flush_ready(disp);
 }
 
 // ---------------- Attitude ----------------
@@ -90,12 +85,12 @@ static void setAttitude(float pitch, float roll)
     lastAng = ang;
 
     // Globe: pivot follows pitch so rotation stays about the screen center
-    lv_img_set_pivot(ui_globe, HORIZON_X, py);
+    lv_image_set_pivot(ui_globe, HORIZON_X, py);
     lv_obj_set_y(ui_globe, HORIZON_Y - py); // globe is center-aligned
-    lv_img_set_angle(ui_globe, ang);
+    lv_image_set_rotation(ui_globe, ang);
 
     // Roll indicator: same angle as the globe (pivot set in SquareLine)
-    lv_img_set_angle(ui_rollindicator, ang);
+    lv_image_set_rotation(ui_rollindicator, ang);
 }
 
 // ---------------- MPU6050 ----------------
@@ -331,7 +326,7 @@ static void nextScreen()
         lv_label_set_text_static(soundStatus, "");
     }
     varioFaceValid = false;
-    lv_scr_load(screens[currentScreen]);
+    lv_screen_load(screens[currentScreen]);
 }
 
 static void handleButton(uint32_t now)
@@ -840,7 +835,7 @@ static void updateAltitude(uint32_t now)
     if (needle != lastNeedle)
     {
         lastNeedle = needle;
-        lv_img_set_angle(ui_needle, needle);
+        lv_image_set_rotation(ui_needle, needle);
     }
 
     int altInt = (int)lroundf(ft);
@@ -878,7 +873,8 @@ static void addBezel(lv_obj_t *screen)
     {
         lv_obj_t *rim = lv_obj_create(screen);
         lv_obj_remove_style_all(rim);
-        lv_obj_clear_flag(rim, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_clickable(rim, false);
+        lv_obj_set_scrollable(rim, false);
         const int diameter = 240 - ring * 4;
         lv_obj_set_size(rim, diameter, diameter);
         lv_obj_center(rim);
@@ -889,9 +885,19 @@ static void addBezel(lv_obj_t *screen)
     }
 }
 
+static void drawInstrumentTriangle(lv_layer_t *layer, const lv_point_t *points, lv_color_t color)
+{
+    lv_draw_triangle_dsc_t triangle;
+    lv_draw_triangle_dsc_init(&triangle);
+    triangle.color = color;
+    for (int i = 0; i < 3; ++i)
+        triangle.p[i] = {points[i].x, points[i].y};
+    lv_draw_triangle(layer, &triangle);
+}
+
 static void drawVarioFace(lv_event_t *event)
 {
-    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
+    lv_layer_t *layer = lv_event_get_layer(event);
     lv_draw_rect_dsc_t fill;
     lv_draw_rect_dsc_init(&fill);
     lv_draw_line_dsc_t stroke;
@@ -910,43 +916,45 @@ static void drawVarioFace(lv_event_t *event)
                             abs(half) <= segments;
         fill.bg_color = lv_color_hex(half == 0 ? 0xa3adb5 :
                                      active ? (speed > 0 ? climbColor : sinkColor) : 0x454d56);
-        const lv_area_t segment = {63, static_cast<lv_coord_t>(y - 1),
-                                   77, static_cast<lv_coord_t>(y + 2)};
-        lv_draw_rect(ctx, &fill, &segment);
+        const lv_area_t segment = {63, static_cast<int32_t>(y - 1),
+                                   77, static_cast<int32_t>(y + 2)};
+        lv_draw_rect(layer, &fill, &segment);
         if (half % 2 == 0)
         {
-            const lv_point_t tickStart = {56, static_cast<lv_coord_t>(y)};
-            const lv_point_t tickEnd = {61, static_cast<lv_coord_t>(y)};
-            lv_draw_line(ctx, &stroke, &tickStart, &tickEnd);
+            const lv_point_t tickStart = {56, static_cast<int32_t>(y)};
+            const lv_point_t tickEnd = {61, static_cast<int32_t>(y)};
+            stroke.p1 = {tickStart.x, tickStart.y};
+            stroke.p2 = {tickEnd.x, tickEnd.y};
+            lv_draw_line(layer, &stroke);
         }
     }
 
     if (speed != 0)
     {
-        const lv_coord_t tip = speed > 0 ? 133 : 146;
-        const lv_coord_t base = speed > 0 ? 146 : 133;
+        const int32_t tip = speed > 0 ? 133 : 146;
+        const int32_t base = speed > 0 ? 146 : 133;
         const lv_point_t arrow[] = {{151, tip}, {143, base}, {159, base}};
         fill.bg_color = lv_color_hex(speed > 0 ? climbColor : sinkColor);
-        lv_draw_triangle(ctx, &fill, arrow);
+        drawInstrumentTriangle(layer, arrow, fill.bg_color);
     }
 
     const lv_point_t wings[] = {{105, 157}, {151, 164}, {197, 157}};
     fill.bg_color = lv_color_hex(0xdfe6eb);
-    lv_draw_triangle(ctx, &fill, wings);
+    drawInstrumentTriangle(layer, wings, fill.bg_color);
     const lv_area_t fuselage = {149, 159, 153, 170};
     fill.radius = LV_RADIUS_CIRCLE;
-    lv_draw_rect(ctx, &fill, &fuselage);
+    lv_draw_rect(layer, &fill, &fuselage);
 }
 
 static lv_point_t compassPoint(int angle, int radius)
 {
-    return {static_cast<lv_coord_t>(120 + radius * lv_trigo_sin(angle) / LV_TRIGO_SIN_MAX),
-            static_cast<lv_coord_t>(120 - radius * lv_trigo_cos(angle) / LV_TRIGO_SIN_MAX)};
+    return {static_cast<int32_t>(120 + radius * lv_trigo_sin(angle) / LV_TRIGO_SIN_MAX),
+            static_cast<int32_t>(120 - radius * lv_trigo_cos(angle) / LV_TRIGO_SIN_MAX)};
 }
 
 static void drawCompassDial(lv_event_t *event)
 {
-    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
+    lv_layer_t *layer = lv_event_get_layer(event);
     lv_draw_rect_dsc_t fill;
     lv_draw_rect_dsc_init(&fill);
     fill.bg_opa = LV_OPA_TRANSP;
@@ -955,7 +963,7 @@ static void drawCompassDial(lv_event_t *event)
     fill.border_opa = LV_OPA_COVER;
     fill.border_width = 1;
     const lv_area_t rim = {12, 12, 228, 228};
-    lv_draw_rect(ctx, &fill, &rim);
+    lv_draw_rect(layer, &fill, &rim);
 
     const int heading = lastHeadingDeg < 0 ? 0 : lastHeadingDeg;
     static const char *const marks[] = {"N", "3", "6", "E", "12", "15", "S", "21", "24", "O", "30", "33"};
@@ -974,22 +982,25 @@ static void drawCompassDial(lv_event_t *event)
         const bool major = degrees % 30 == 0;
         const lv_point_t outer = compassPoint(angle, 81);
         const lv_point_t inner = compassPoint(angle, major ? 71 : 76);
-        lv_draw_line(ctx, &tick, &outer, &inner);
+        tick.p1 = {outer.x, outer.y};
+        tick.p2 = {inner.x, inner.y};
+        lv_draw_line(layer, &tick);
         if (major)
         {
             const lv_point_t center = compassPoint(angle, 94);
-            const lv_coord_t top = center.y - lv_font_get_line_height(label.font) / 2;
-            const lv_area_t textArea = {static_cast<lv_coord_t>(center.x - 12), top,
-                                        static_cast<lv_coord_t>(center.x + 12),
-                                        static_cast<lv_coord_t>(top + lv_font_get_line_height(label.font) - 1)};
-            lv_draw_label(ctx, &label, &textArea, marks[degrees / 30], nullptr);
+            const int32_t top = center.y - lv_font_get_line_height(label.font) / 2;
+            const lv_area_t textArea = {static_cast<int32_t>(center.x - 12), top,
+                                        static_cast<int32_t>(center.x + 12),
+                                        static_cast<int32_t>(top + lv_font_get_line_height(label.font) - 1)};
+            label.text = marks[degrees / 30];
+            lv_draw_label(layer, &label, &textArea);
         }
     }
 
     lv_draw_rect_dsc_init(&fill);
     fill.bg_color = lv_color_hex(0x72f233);
     const lv_point_t pointer[] = {{113, 33}, {127, 33}, {120, 42}};
-    lv_draw_triangle(ctx, &fill, pointer);
+    drawInstrumentTriangle(layer, pointer, fill.bg_color);
 }
 
 static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent)
@@ -1025,26 +1036,17 @@ void setup()
     display.setSwapBytes(true);
 
     lv_init();
-    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, screenWidth * DRAW_BUFFER_ROWS);
-
-    static lv_disp_drv_t disp_drv;
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res = screenWidth;
-    disp_drv.ver_res = screenHeight;
-    disp_drv.flush_cb = my_disp_flush;
-    disp_drv.draw_buf = &draw_buf;
-    lv_disp_t *lvDisplay = lv_disp_drv_register(&disp_drv);
-    if (lvDisplay)
+    lv_tick_set_cb([]() -> uint32_t { return millis(); });
+    lv_display_t *lvDisplay = lv_display_create(screenWidth, screenHeight);
+    if (!lvDisplay)
     {
-        lv_timer_t *refreshTimer = _lv_disp_get_refr_timer(lvDisplay);
-        if (refreshTimer) lv_timer_set_period(refreshTimer, DISPLAY_REFRESH_MS);
+        Serial.println("LVGL display creation failed");
+        return;
     }
-
-    static lv_indev_drv_t indev_drv;
-    lv_indev_drv_init(&indev_drv);
-    indev_drv.type = LV_INDEV_TYPE_POINTER;
-    indev_drv.read_cb = my_touchpad_read;
-    lv_indev_drv_register(&indev_drv);
+    lv_display_set_color_format(lvDisplay, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(lvDisplay, buf1, buf2, sizeof(buf1), LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(lvDisplay, flushDisplay);
+    lv_timer_set_period(lv_display_get_refr_timer(lvDisplay), DISPLAY_REFRESH_MS);
 
     ui_init();
     screens[Horizon] = ui_Screen1;
@@ -1057,8 +1059,8 @@ void setup()
     lv_obj_set_style_pad_right(attitudeReadout, 5, 0);
     instrumentLabel(ui_Screen3, "ALT", 0, -43, 0x75d9ff);
     altitudeFeet = instrumentLabel(ui_Screen3, "---", 0, 57, 0x75d9ff);
-    lv_obj_add_flag(ui_Image1, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(ui_Image2, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(ui_Image1, true);
+    lv_obj_set_hidden(ui_Image2, true);
     lv_obj_set_style_bg_color(ui_Screen2, lv_color_hex(0x090e14), 0);
     lv_obj_set_style_bg_opa(ui_Screen2, LV_OPA_COVER, 0);
     lv_obj_align(ui_Label1, LV_ALIGN_CENTER, 0, 0);
@@ -1083,7 +1085,7 @@ void setup()
     soundStatus = instrumentLabel(screens[SoundVario], "", 0, 73, 0xffffff);
     for (lv_obj_t *screen : screens) addBezel(screen);
     setAttitude(0, 0);
-    lv_img_set_angle(ui_needle, 0);
+    lv_image_set_rotation(ui_needle, 0);
 
     pinMode(PIN_BTN, INPUT_PULLUP);
     initBuzzer();
@@ -1155,12 +1157,10 @@ void setup()
 
 void loop()
 {
-    static uint32_t lastTick = 0;
+    if (!screens[Horizon]) { delay(100); return; }
     static uint32_t lastUpdate = 0;
 
     uint32_t now = millis();
-    lv_tick_inc(now - lastTick);
-    lastTick = now;
 
     handleButton(now);
 
