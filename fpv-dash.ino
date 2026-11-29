@@ -467,7 +467,10 @@ static CompassCalibration calibration = {{-521.5f, 364.0f, 0}, {1.100f, 0.927f, 
 static int8_t compassAxes[3];
 static bool compassAligned;
 static constexpr uint32_t COMPASS_CALIBRATION_MS = 30000;
+static constexpr uint32_t COMPASS_SAVED_NOTICE_MS = 10000;
 static uint32_t calibrationStart, headingSample;
+static uint32_t compassSavedAt;
+static bool compassSavedNotice;
 static int16_t minimum[3], maximum[3];
 static unsigned samples;
 static CompassSample compassSamples[300];
@@ -583,6 +586,7 @@ static bool fitCompassMounting(CompassMounting &candidate)
 static void compassHold(uint32_t now)
 {
     if (!headingOk) return;
+    compassSavedNotice = false;
     collecting = !collecting;
     headingReset = true;
     lastHeadingDeg = -1;
@@ -643,10 +647,14 @@ static void finishCalibration()
     compassAligned = true;
     headingReset = true;
     lv_label_set_text_static(compassStatus, "Ajuste guardado");
+    compassSavedAt = millis();
+    compassSavedNotice = true;
 }
 
 static float filteredHeading = 0;
-static const float FILTER_ALPHA = 0.20f;
+static uint32_t headingFilterMs;
+static constexpr float HEADING_FILTER_SECONDS = 0.35f;
+static constexpr float HEADING_DISPLAY_THRESHOLD = 0.70f;
 
 static float angleDifference(float from, float to)
 {
@@ -745,14 +753,25 @@ static void updateHeading(uint32_t now)
     }
     if (heading < 0) heading += 360.0f;
 
-    if (headingReset)
+    const uint32_t elapsed = now - headingFilterMs;
+    headingFilterMs = now;
+    if (headingReset || elapsed > 500)
     {
         filteredHeading = heading;
         headingReset = false;
     }
-    filteredHeading += FILTER_ALPHA * angleDifference(filteredHeading, heading);
+    else
+    {
+        const float dt = elapsed * 0.001f;
+        const float weight = dt / (HEADING_FILTER_SECONDS + dt);
+        filteredHeading += weight * angleDifference(filteredHeading, heading);
+    }
     if (filteredHeading < 0) filteredHeading += 360;
     if (filteredHeading >= 360) filteredHeading -= 360;
+
+    // Keep the dial and the readout steady when noise straddles a rounding boundary.
+    if (lastHeadingDeg >= 0 &&
+        fabsf(angleDifference(lastHeadingDeg, filteredHeading)) < HEADING_DISPLAY_THRESHOLD) return;
 
     int deg = (int)(filteredHeading + 0.5f);
     if (deg >= 360) deg = 0;
@@ -1383,6 +1402,11 @@ void loop()
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
     const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
     if (headingOk && currentScreen == Compass) updateHeading(millis());
+    if (compassSavedNotice && millis() - compassSavedAt >= COMPASS_SAVED_NOTICE_MS)
+    {
+        compassSavedNotice = false;
+        lv_label_set_text_static(compassStatus, "");
+    }
 
     if (currentScreen == Horizon && now - lastUpdate >= DISPLAY_REFRESH_MS)
     {
