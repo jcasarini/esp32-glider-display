@@ -33,14 +33,14 @@ Use a XIAO ESP32S3 Plus, an MPU6050, a QMC5883P, a BMP280, a GC9A01 SPI display,
 | Sensors and display | VCC for 3.3 V-compatible modules | 3V3 | — |
 | All peripherals | GND or return | GND | — |
 
-The sensors share a **100 kHz** I²C bus. If the breakouts lack pull-ups, fit one 4.7 kΩ resistor from SDA to 3V3 and one from SCL to 3V3 for short bench wiring. The screen button uses the XIAO’s internal pull-up. D9 is the button input in this firmware, so keep any display backlight connection off D9. Use a suitable driver if the buzzer needs more voltage or current than the GPIO can supply.
+The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** pull-up resistor from SDA to **3V3** and one **4.7 kΩ** pull-up resistor from SCL to **3V3**. Use one pair for the shared bus and account for any pull-ups already fitted on the sensor breakouts. The screen button uses the XIAO’s internal pull-up. D9 is the button input in this firmware, so keep any display backlight connection off D9. Use a suitable driver if the buzzer needs more voltage or current than the GPIO can supply.
 
 ## Build and upload
 
-1. Download this branch or clone it into a folder named `fpv-dash`. Keep the sketch, driver, and generated UI files together.
+1. Download the `main` branch or clone it into a folder named `fpv-dash`. Keep the sketch, driver, and generated UI files together.
 
    ```sh
-   git clone --branch Update-to-lvg-9.6.0 https://github.com/jcasarini/esp32-glider-display.git fpv-dash
+   git clone --branch main https://github.com/jcasarini/esp32-glider-display.git fpv-dash
    ```
 
 2. Install the **esp32 by Espressif Systems** Arduino board package. Select **XIAO_ESP32S3_PLUS** and enable **USB CDC On Boot**. The display uses the XIAO's UART pins for CS and RST, so use USB for Serial Monitor. [Seeed Arduino setup](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
