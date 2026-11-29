@@ -1,6 +1,6 @@
 // Artificial Horizon Indicator using ESP32S3 and MPU6050 with GC9A01 Round Display
 // Screens: horizon, heading, altitude, barometric vario, IMU-assisted vario and sound vario
-// Button on GPIO 6 (to GND, INPUT_PULLUP) cycles the screens
+// XIAO ESP32S3 Plus button on D0 (to GND, INPUT_PULLUP) cycles the screens
 // An open source project by LazyDays Creation https://www.facebook.com/lazydayyt
 
 #include <Arduino.h>
@@ -24,11 +24,11 @@ extern "C"
 #include "ui_Screen3.h"
 }
 
-#define PIN_BL  8 // Display backlight, not used for my display
-#define PIN_SCL 3
-#define PIN_SDA 4
-#define PIN_BTN 6 // Screen button (to GND)
-#define PIN_BUZZER 5 // Passive piezo or buzzer driver input
+#define PIN_BL     8 // XIAO D9, optional display backlight enable
+#define PIN_SCL    6 // XIAO D5
+#define PIN_SDA    5 // XIAO D4
+#define PIN_BTN    1 // XIAO D0, momentary switch to GND
+#define PIN_BUZZER 2 // XIAO D1, passive piezo or buzzer driver input
 
 // ---------------- Display (GC9A01, config in LGFX_GC9A01.hpp) ----------------
 LGFX display;
@@ -459,8 +459,8 @@ static bool altitudeReady, varioReady;
 static float fusedSpeed;
 static bool fusionReady;
 
-static constexpr float AUDIO_CLIMB_START = 0.3f;
-static constexpr float AUDIO_SINK_START = -2.0f;
+static constexpr float AUDIO_CLIMB_START = 0.2f;
+static constexpr float AUDIO_SINK_START = -2.5f;
 static bool buzzerReady;
 static constexpr uint8_t BUZZER_CHANNEL = 0; // Arduino-ESP32 2.x
 
@@ -494,7 +494,9 @@ static const char *updateSoundVario(uint32_t now, bool available, float speed)
     }
     else if (listening && speed <= AUDIO_SINK_START)
     {
-        hz = 420;
+        // Keep the tone continuous and lower its pitch as sink increases.
+        const float sink = constrain(-speed, -AUDIO_SINK_START, 8.0f);
+        hz = (unsigned)lroundf(1300.0f / sink);
         status = "Sink tone";
     }
     else if (currentScreen == SoundVario)

@@ -29,11 +29,11 @@ public:
 
             cfg.dma_channel = SPI_DMA_CH_AUTO;
 
-            cfg.pin_sclk = 13;
-            cfg.pin_mosi = 12;
+            cfg.pin_sclk = 7;  // XIAO D8
+            cfg.pin_mosi = 9;  // XIAO D10
             cfg.pin_miso = -1; // not used
 
-            cfg.pin_dc = 10;
+            cfg.pin_dc = 4;    // XIAO D3
 
             _bus.config(cfg);
 
@@ -43,8 +43,8 @@ public:
         {
             auto cfg = _panel.config();
 
-            cfg.pin_cs = 9;
-            cfg.pin_rst = 11;
+            cfg.pin_cs = 43;    // XIAO D6
+            cfg.pin_rst = 44;   // XIAO D7
             cfg.pin_busy = -1;
 
             cfg.panel_width = 240;
