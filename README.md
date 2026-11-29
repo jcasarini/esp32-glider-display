@@ -1,14 +1,14 @@
 # ESP32 Glider Display
 
-A six-screen instrument display for a Seeed Studio XIAO ESP32S3 Plus and a 240 × 240 round GC9A01 TFT. This branch uses **LVGL 9.6.0** and LovyanGFX. The project is a hobby prototype for bench testing and model aircraft.
+A six-screen instrument display for a Seeed Studio XIAO ESP32S3 Plus and a 240 × 240 round GC9A01 TFT. The firmware uses **LVGL 9.6.0** and LovyanGFX. The project is a hobby prototype for bench testing and model aircraft.
 
 ## Screens
 
 | Screen | What it shows |
 | --- | --- |
-| Artificial horizon | Pitch and roll from the MPU6050, zeroed against the startup pose |
+| Artificial horizon | Pitch and roll from the MPU6050, with startup zeroing and on-screen recalibration |
 | Compass | Tilt-compensated magnetic heading from the QMC5883P and MPU6050, with calibration prompts in Latin American Spanish |
-| Altimeter | BMP280 altitude relative to power-on, with meters as the main readout and feet below |
+| Altimeter | BMP280 altitude relative to the current zero, with meters as the main readout and feet below |
 | BARO VARIO | BMP280-only climb or sink rate in m/s |
 | FUSED VARIO | IMU-assisted vertical speed. **Corregida** indicates fusion is active. **Baro** indicates barometric fallback. |
 | SOUND VARIO | Vertical speed with a passive piezo output. Climb beeps start at **+0.2 m/s**. A continuous sink tone starts at **−2.5 m/s** and drops in pitch as sink increases. |
@@ -50,11 +50,13 @@ The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** p
 
 ## Controls and calibration
 
-- **Cycle screens.** Press and release the external button wired between **D9** and **GND**.
-- **Zero the horizon.** On the horizon screen, hold the button for about 1.2 seconds and release it when **Suelta el pulsador** appears. Keep the assembly still in the position you want to use as zero until **Horizonte calibrado** appears. The confirmation disappears after two seconds.
-- **Calibrate the compass.** On the compass screen, hold the button for about 1.2 seconds. Slowly rotate the whole assembly through all three axes, keeping the two sensor boards fixed relative to each other. The bar and percentage show elapsed time in the 30-second calibration. **Ajuste guardado** confirms the calibration was saved. Hold the button again to cancel. The firmware detects relative sensor alignment in 90° increments.
-- **Zero the altimeter.** On the altimeter screen, hold the button for about 1.2 seconds at the desired reference elevation. It averages the current pressure and uses it as zero. **Altitud en cero** disappears after two seconds.
+- **Cycle screens.** Briefly press and release the external button wired between **D9** and **GND**. A hold of about 1.2 seconds starts calibration on the horizon, compass, or altimeter screen.
+- **Zero the horizon.** On the horizon screen, hold the button for about 1.2 seconds and release it when **Suelta el pulsador** appears. Keep the assembly still at the desired zero. After release, the firmware lets the unit settle, filters out small sensor fluctuations, and waits for a steady sample window. **Horizonte calibrado** confirms the new pitch and roll zero and disappears after two seconds.
+- **Calibrate the compass.** On the compass screen, hold the button for about 1.2 seconds. Slowly turn the whole assembly around its vertical axis, tumble it forward and back, then roll it like a steering wheel. Keep the compass and IMU fixed relative to each other. The bar and percentage show elapsed time in the 30-second calibration. **Ajuste guardado** confirms the calibration passed and was saved to flash. Hold the button again to cancel. The firmware detects relative sensor alignment in 90° increments.
+- **Zero the altimeter.** On the altimeter screen, hold the button for about 1.2 seconds at the desired reference elevation. Wait at that elevation while the firmware averages the pressure. **Altitud en cero** confirms the new **0 m / 0 ft** reference and disappears after two seconds.
 - **Check sound.** Enter **SOUND VARIO** to enable the piezo output. Sound stops when you leave the screen or pressure data goes stale.
+
+Horizon and altimeter references are set again at power-on. A successful compass calibration is saved across restarts.
 
 ## Troubleshooting
 
@@ -63,6 +65,8 @@ The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** p
 | `lvgl.h: No such file or directory` | Install LVGL 9.6.0 and check that Arduino IDE is using the correct sketchbook. |
 | LVGL API or image-type compile errors | Verify that the sketch and assets come from this branch and that Arduino selected LVGL 9.6.0. |
 | `Attitude unavailable` | Check the MPU6050 wiring and Serial Monitor. The standard chip ID is `0x68`. The `0x72` path is experimental bench support. |
+| Horizon shows **Reintenta sin moverlo** | After releasing the button, let the unit rest on a stable support until calibration finishes. |
+| Compass shows **Intenta de nuevo** | Repeat the calibration more slowly and cover all three axes, including sideways and upside-down poses. |
 | Compass shows `---` when upright | Verify that the horizon is receiving IMU data, then run the three-axis compass calibration. |
 | Vario shows `--.-` | Check the BMP280 and its wiring. The firmware accepts BMP280 addresses `0x76` and `0x77`. |
 | Button does nothing | Briefly jumper XIAO **D9** directly to **GND** and release it. Look for `D9: pressed` and `D9: released` in Serial Monitor. |
