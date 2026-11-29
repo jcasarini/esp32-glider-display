@@ -105,6 +105,7 @@ static const float ALPHA = 0.98f; // complementary filter: gyro weight (higher =
 Adafruit_MPU6050 mpu;
 static constexpr bool ALLOW_IMU_0X72_BENCH = true;
 static bool benchImu;
+static bool imuConfigured;
 static bool sensorOk = false;
 static float gyroBiasX = 0, gyroBiasY = 0; // rad/s
 struct ImuVector { float x, y, z; };
@@ -112,6 +113,9 @@ static float dot(const ImuVector &a, const ImuVector &b);
 static ImuVector cross(const ImuVector &a, const ImuVector &b);
 static ImuVector unit(const ImuVector &v);
 static ImuVector forwardAxis, leftAxis, upAxis;
+static ImuVector mountingForward;
+static bool applyAttitudeCalibration(const ImuVector &accelSum, const ImuVector &gyroSum,
+                                     int valid, bool startup);
 static float rollDeg = 0, pitchDeg = 0;
 static float gravityReference = 9.80665f;
 static float verticalAcceleration;
@@ -119,6 +123,14 @@ static bool accelerationValid;
 static ImuVector latestRawAccel;
 static uint32_t motionSampleMs;
 static bool motionAvailable;
+
+enum class Rezero { None, Horizon, Altimeter };
+static Rezero rezero = Rezero::None;
+static uint32_t rezeroStarted;
+static unsigned rezeroSamples;
+static ImuVector rezeroAccelSum, rezeroGyroSum, rezeroFirstAccel;
+static bool rezeroMoved;
+static float rezeroPressureSum;
 
 static bool readImuRegisters(uint8_t reg, uint8_t *data, size_t count)
 {
@@ -211,18 +223,26 @@ static bool calibrateSensor()
         gyroSum.z += g.gyro.z;
         ++valid;
     }
-    if (valid < 150) return false;
+    return valid >= 150 && applyAttitudeCalibration(accelSum, gyroSum, valid, true);
+}
+
+static bool applyAttitudeCalibration(const ImuVector &accelSum, const ImuVector &gyroSum,
+                                     int valid, bool startup)
+{
     const float measuredGravity = sqrtf(dot(accelSum, accelSum)) / valid;
     if (!isfinite(measuredGravity) || measuredGravity < 9.0f || measuredGravity > 10.6f)
         return false;
-    gravityReference = measuredGravity;
-    upAxis = unit(accelSum);
-
+    const ImuVector newUp = unit(accelSum);
     // Upright: the component face looks toward the pilot, so forward is into the PCB.
     // Flat: retain the original sensor X direction as forward.
-    const ImuVector mountingForward = fabsf(upAxis.z) < 0.7071f
-        ? ImuVector{0, 0, -1} : ImuVector{1, 0, 0};
-    leftAxis = unit(cross(upAxis, mountingForward));
+    if (startup)
+        mountingForward = fabsf(newUp.z) < 0.7071f ? ImuVector{0, 0, -1} : ImuVector{1, 0, 0};
+    const ImuVector newLeft = cross(newUp, mountingForward);
+    if (dot(newLeft, newLeft) < 0.03f) return false;
+
+    gravityReference = measuredGravity;
+    upAxis = newUp;
+    leftAxis = unit(newLeft);
     forwardAxis = cross(leftAxis, upAxis);
     gyroBiasX = dot(gyroSum, forwardAxis) / valid;
     gyroBiasY = dot(gyroSum, leftAxis) / valid;
@@ -257,6 +277,22 @@ static void updateSensor()
     motionSampleMs = millis();
     motionAvailable = true;
     const ImuVector rawGyro{g.gyro.x, g.gyro.y, g.gyro.z};
+    if (rezero == Rezero::Horizon)
+    {
+        if (rezeroSamples == 0) rezeroFirstAccel = rawAccel;
+        const ImuVector movement{rawAccel.x - rezeroFirstAccel.x,
+                                 rawAccel.y - rezeroFirstAccel.y,
+                                 rawAccel.z - rezeroFirstAccel.z};
+        rezeroMoved |= dot(movement, movement) > 0.64f;
+        rezeroAccelSum.x += rawAccel.x;
+        rezeroAccelSum.y += rawAccel.y;
+        rezeroAccelSum.z += rawAccel.z;
+        rezeroGyroSum.x += rawGyro.x;
+        rezeroGyroSum.y += rawGyro.y;
+        rezeroGyroSum.z += rawGyro.z;
+        ++rezeroSamples;
+    }
+    if (!sensorOk) return;
     const float ax = dot(rawAccel, forwardAxis);
     const float ay = dot(rawAccel, leftAxis);
     const float az = dot(rawAccel, upAxis);
@@ -290,6 +326,7 @@ static bool varioFaceValid;
 static int varioFaceTenths;
 static bool collecting = false;
 static void compassHold(uint32_t now);
+static void startRezero(uint32_t now);
 static Screen currentScreen = Horizon;
 static bool headingReset = true; // re-seed heading filter when screen 2 is entered
 static bool altReset = true;     // re-seed altitude filter when screen 3 is entered
@@ -348,12 +385,14 @@ static void handleButton(uint32_t now)
             pressed = now;
             held = false;
         }
-        else if (!held && !collecting) nextScreen();
+        else if (!held && !collecting && rezero == Rezero::None) nextScreen();
     }
-    if (stable == LOW && !held && currentScreen == Compass && now - pressed >= 1200)
+    if (stable == LOW && !held && now - pressed >= 1200 &&
+        (currentScreen == Compass || currentScreen == Horizon || currentScreen == Altimeter))
     {
         held = true;
-        compassHold(now);
+        if (currentScreen == Compass) compassHold(now);
+        else if (rezero == Rezero::None) startRezero(now);
     }
 }
 
@@ -675,8 +714,9 @@ static const float ALT_MAX_FT = 9000.0f;
 static const float ALT_FILTER = 0.2f;
 
 Adafruit_BMP280 bmp;
+static bool barometerConfigured;
 static bool altOk = false;
-static float pressureZero = 1013.25f; // hPa, set at startup
+static float pressureZero = 1013.25f; // hPa
 static float filteredAltFt = 0;
 
 static bool calibrateAltitude()
@@ -797,6 +837,12 @@ static void updateAltitude(uint32_t now)
 
     float p = bmp.readPressure() / 100.0f;
     if (!isfinite(p) || p < 300 || p > 1100) return;
+    if (rezero == Rezero::Altimeter)
+    {
+        rezeroPressureSum += p;
+        ++rezeroSamples;
+    }
+    if (!altOk) return;
 
     float altitude = 44330.0f * (1.0f - powf(p / pressureZero, 0.1903f));
     uint32_t elapsed = now - altitudeSample;
@@ -864,6 +910,93 @@ static lv_obj_t *instrumentLabel(lv_obj_t *screen, const char *text, int x, int 
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
     lv_obj_align(label, LV_ALIGN_CENTER, x, y);
     return label;
+}
+
+static lv_obj_t *horizonNotice, *altitudeNotice, *activeNotice;
+static uint32_t noticeShown;
+static bool noticeTemporary;
+
+static lv_obj_t *createCalibrationNotice(lv_obj_t *screen)
+{
+    lv_obj_t *label = instrumentLabel(screen, "", 0, -58, 0xffffff);
+    lv_obj_set_style_bg_color(label, lv_color_hex(0x090e14), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_left(label, 8, 0);
+    lv_obj_set_style_pad_right(label, 8, 0);
+    lv_obj_set_style_pad_top(label, 4, 0);
+    lv_obj_set_style_pad_bottom(label, 4, 0);
+    lv_obj_set_style_radius(label, 5, 0);
+    lv_obj_set_hidden(label, true);
+    return label;
+}
+
+static void showCalibrationNotice(lv_obj_t *label, const char *text, uint32_t now, bool temporary)
+{
+    if (activeNotice && activeNotice != label) lv_obj_set_hidden(activeNotice, true);
+    activeNotice = label;
+    noticeShown = now;
+    noticeTemporary = temporary;
+    lv_label_set_text_static(label, text);
+    lv_obj_set_hidden(label, false);
+}
+
+static void startRezero(uint32_t now)
+{
+    const bool horizon = currentScreen == Horizon;
+    lv_obj_t *label = horizon ? horizonNotice : altitudeNotice;
+    if (!(horizon ? imuConfigured : barometerConfigured))
+    {
+        showCalibrationNotice(label, "Sensor no disponible", now, true);
+        return;
+    }
+
+    rezero = horizon ? Rezero::Horizon : Rezero::Altimeter;
+    rezeroStarted = now;
+    rezeroSamples = 0;
+    rezeroAccelSum = {};
+    rezeroGyroSum = {};
+    rezeroMoved = false;
+    rezeroPressureSum = 0;
+    showCalibrationNotice(label, horizon ? "Calibrando..." : "Ajustando altitud...", now, false);
+}
+
+static void updateRezero(uint32_t now)
+{
+    if (rezero != Rezero::None && now - rezeroStarted >= 1250)
+    {
+        if (rezero == Rezero::Horizon)
+        {
+            const bool success = !rezeroMoved && rezeroSamples >= 60 &&
+                applyAttitudeCalibration(rezeroAccelSum, rezeroGyroSum, rezeroSamples, !sensorOk);
+            if (success)
+            {
+                sensorOk = true;
+                accelerationValid = false;
+                fusionReady = false;
+            }
+            showCalibrationNotice(horizonNotice, success ? "Horizonte calibrado" : "Reintenta sin moverlo",
+                                  now, true);
+        }
+        else
+        {
+            const bool success = rezeroSamples >= 12;
+            if (success)
+            {
+                pressureZero = rezeroPressureSum / rezeroSamples;
+                altOk = true;
+                altReset = true;
+                altitudeReady = varioReady = fusionReady = false;
+            }
+            showCalibrationNotice(altitudeNotice, success ? "Altitud en cero" : "No se pudo calibrar",
+                                  now, true);
+        }
+        rezero = Rezero::None;
+    }
+    if (activeNotice && noticeTemporary && now - noticeShown >= 2000)
+    {
+        lv_obj_set_hidden(activeNotice, true);
+        activeNotice = nullptr;
+    }
 }
 
 static void addBezel(lv_obj_t *screen)
@@ -1059,6 +1192,8 @@ void setup()
     lv_obj_set_style_pad_right(attitudeReadout, 5, 0);
     instrumentLabel(ui_Screen3, "ALT", 0, -43, 0x75d9ff);
     altitudeFeet = instrumentLabel(ui_Screen3, "---", 0, 57, 0x75d9ff);
+    horizonNotice = createCalibrationNotice(ui_Screen1);
+    altitudeNotice = createCalibrationNotice(ui_Screen3);
     lv_obj_set_hidden(ui_Image1, true);
     lv_obj_set_hidden(ui_Image2, true);
     lv_obj_set_style_bg_color(ui_Screen2, lv_color_hex(0x090e14), 0);
@@ -1095,7 +1230,6 @@ void setup()
     if (!i2cReady) Serial.println("I2C initialization failed");
     uint8_t imuId = 0;
     const bool imuIdentified = i2cReady && readImuRegisters(MPU6050_WHO_AM_I, &imuId, 1);
-    bool imuConfigured = false;
     if (imuIdentified && imuId == MPU6050_DEVICE_ID && mpu.begin())
     {
         mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
@@ -1137,6 +1271,7 @@ void setup()
 
     if (i2cReady && (bmp.begin(0x76) || bmp.begin(0x77)))
     {
+        barometerConfigured = true;
         bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
                         Adafruit_BMP280::SAMPLING_X2,
                         Adafruit_BMP280::SAMPLING_X16,
@@ -1164,8 +1299,9 @@ void loop()
 
     handleButton(now);
 
-    if (sensorOk) updateSensor();
-    if (altOk) updateAltitude(now);
+    if (sensorOk || (imuConfigured && rezero == Rezero::Horizon)) updateSensor();
+    if (altOk || (barometerConfigured && rezero == Rezero::Altimeter)) updateAltitude(now);
+    updateRezero(now);
     updateVarioFusion(now);
     const bool baroAvailable = varioReady && now - altitudeSample <= 500;
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;

@@ -51,9 +51,9 @@ The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** p
 ## Controls and calibration
 
 - **Cycle screens.** Press and release the external button wired between **D9** and **GND**.
-- **Zero the horizon.** Hold the assembly still in its intended neutral position and reset the XIAO. For a face-forward vertical mount, keep it upright while it starts.
+- **Zero the horizon.** On the horizon screen, hold the button for about 1.2 seconds. Keep the assembly still in the position you want to use as zero until **Horizonte calibrado** appears. The message disappears after two seconds.
 - **Calibrate the compass.** On the compass screen, hold the button for about 1.2 seconds. Slowly rotate the whole assembly through all three axes for 30 seconds, keeping the two sensor boards fixed relative to each other. **Ajuste guardado** confirms the calibration was saved. The firmware detects relative sensor alignment in 90° increments.
-- **Zero the altimeter.** Reset the unit at the desired reference elevation. It averages the startup pressure and uses that as zero.
+- **Zero the altimeter.** On the altimeter screen, hold the button for about 1.2 seconds at the desired reference elevation. It averages the current pressure and uses it as zero. **Altitud en cero** disappears after two seconds.
 - **Check sound.** Enter **SOUND VARIO** to enable the piezo output. Sound stops when you leave the screen or pressure data goes stale.
 
 ## Troubleshooting
