@@ -124,13 +124,20 @@ static ImuVector latestRawAccel;
 static uint32_t motionSampleMs;
 static bool motionAvailable;
 
-enum class Rezero { None, Horizon, Altimeter };
+enum class Rezero { None, HorizonWaitRelease, Horizon, Altimeter };
 static Rezero rezero = Rezero::None;
 static uint32_t rezeroStarted;
+static uint32_t rezeroStableSince;
+static uint32_t rezeroLastSample;
 static unsigned rezeroSamples;
 static ImuVector rezeroAccelSum, rezeroGyroSum, rezeroFirstAccel;
-static bool rezeroMoved;
+static ImuVector rezeroFilteredAccel;
+static bool rezeroFilterReady;
+static void collectHorizonSample(const ImuVector &accel, const ImuVector &gyro, float dt);
 static float rezeroPressureSum;
+static constexpr uint32_t HORIZON_SETTLE_MS = 350;
+static constexpr uint32_t HORIZON_STEADY_MS = 900;
+static constexpr uint32_t HORIZON_REZERO_TIMEOUT_MS = 4500;
 
 static bool readImuRegisters(uint8_t reg, uint8_t *data, size_t count)
 {
@@ -251,6 +258,48 @@ static bool applyAttitudeCalibration(const ImuVector &accelSum, const ImuVector 
     return true;
 }
 
+static void collectHorizonSample(const ImuVector &accel, const ImuVector &gyro, float dt)
+{
+    const float magnitudeSquared = dot(accel, accel);
+    if (!(magnitudeSquared >= 49.0f && magnitudeSquared <= 169.0f)) return;
+
+    if (!rezeroFilterReady)
+    {
+        rezeroFilteredAccel = accel;
+        rezeroFilterReady = true;
+    }
+    const ImuVector noise{accel.x - rezeroFilteredAccel.x,
+                          accel.y - rezeroFilteredAccel.y,
+                          accel.z - rezeroFilteredAccel.z};
+    // Smooth the motion check over 150 ms. Average accepted raw samples for the zero.
+    const float weight = dt / (0.15f + dt);
+    rezeroFilteredAccel.x += weight * noise.x;
+    rezeroFilteredAccel.y += weight * noise.y;
+    rezeroFilteredAccel.z += weight * noise.z;
+    const ImuVector movement{rezeroFilteredAccel.x - rezeroFirstAccel.x,
+                             rezeroFilteredAccel.y - rezeroFirstAccel.y,
+                             rezeroFilteredAccel.z - rezeroFirstAccel.z};
+    if (rezeroSamples == 0 || motionSampleMs - rezeroLastSample > 150 ||
+        dot(movement, movement) > 0.64f)
+    {
+        rezeroFirstAccel = rezeroFilteredAccel;
+        rezeroStableSince = motionSampleMs;
+        rezeroSamples = 0;
+        rezeroAccelSum = {};
+        rezeroGyroSum = {};
+    }
+    if (dot(noise, noise) > 2.25f) return;
+
+    rezeroAccelSum.x += accel.x;
+    rezeroAccelSum.y += accel.y;
+    rezeroAccelSum.z += accel.z;
+    rezeroGyroSum.x += gyro.x;
+    rezeroGyroSum.y += gyro.y;
+    rezeroGyroSum.z += gyro.z;
+    rezeroLastSample = motionSampleMs;
+    ++rezeroSamples;
+}
+
 // ~100 Hz, non-blocking
 static void updateSensor()
 {
@@ -277,21 +326,8 @@ static void updateSensor()
     motionSampleMs = millis();
     motionAvailable = true;
     const ImuVector rawGyro{g.gyro.x, g.gyro.y, g.gyro.z};
-    if (rezero == Rezero::Horizon)
-    {
-        if (rezeroSamples == 0) rezeroFirstAccel = rawAccel;
-        const ImuVector movement{rawAccel.x - rezeroFirstAccel.x,
-                                 rawAccel.y - rezeroFirstAccel.y,
-                                 rawAccel.z - rezeroFirstAccel.z};
-        rezeroMoved |= dot(movement, movement) > 0.64f;
-        rezeroAccelSum.x += rawAccel.x;
-        rezeroAccelSum.y += rawAccel.y;
-        rezeroAccelSum.z += rawAccel.z;
-        rezeroGyroSum.x += rawGyro.x;
-        rezeroGyroSum.y += rawGyro.y;
-        rezeroGyroSum.z += rawGyro.z;
-        ++rezeroSamples;
-    }
+    if (rezero == Rezero::Horizon && motionSampleMs - rezeroStarted >= HORIZON_SETTLE_MS)
+        collectHorizonSample(rawAccel, rawGyro, dt);
     if (!sensorOk) return;
     const float ax = dot(rawAccel, forwardAxis);
     const float ay = dot(rawAccel, leftAxis);
@@ -320,6 +356,7 @@ enum Screen : uint8_t { Horizon, Compass, Altimeter, BaroVario, FusedVario, Soun
 static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent);
 static lv_obj_t *screens[ScreenCount];
 static lv_obj_t *baroValue, *fusedValue, *fusionStatus, *compassStatus;
+static lv_obj_t *compassProgress;
 static lv_obj_t *soundValue, *soundStatus;
 static lv_obj_t *attitudeReadout, *altitudeFeet;
 static bool varioFaceValid;
@@ -327,6 +364,7 @@ static int varioFaceTenths;
 static bool collecting = false;
 static void compassHold(uint32_t now);
 static void startRezero(uint32_t now);
+static void releaseRezero(uint32_t now);
 static Screen currentScreen = Horizon;
 static bool headingReset = true; // re-seed heading filter when screen 2 is entered
 static bool altReset = true;     // re-seed altitude filter when screen 3 is entered
@@ -385,6 +423,7 @@ static void handleButton(uint32_t now)
             pressed = now;
             held = false;
         }
+        else if (rezero == Rezero::HorizonWaitRelease) releaseRezero(now);
         else if (!held && !collecting && rezero == Rezero::None) nextScreen();
     }
     if (stable == LOW && !held && now - pressed >= 1200 &&
@@ -427,6 +466,7 @@ static ImuVector mapMagnetic(const ImuVector &magnetic, const int8_t *axes);
 static CompassCalibration calibration = {{-521.5f, 364.0f, 0}, {1.100f, 0.927f, 1}};
 static int8_t compassAxes[3];
 static bool compassAligned;
+static constexpr uint32_t COMPASS_CALIBRATION_MS = 30000;
 static uint32_t calibrationStart, headingSample;
 static int16_t minimum[3], maximum[3];
 static unsigned samples;
@@ -552,8 +592,11 @@ static void compassHold(uint32_t now)
         samples = 0;
         pairedSamples = 0;
         lastPairedSample = now - 100;
-        lv_label_set_text(ui_Label1, "---");
+        lv_bar_set_value(compassProgress, 0, LV_ANIM_OFF);
+        lv_label_set_text_static(ui_Label1, "0%");
     }
+    else lv_label_set_text_static(ui_Label1, "---");
+    lv_obj_set_hidden(compassProgress, !collecting);
     lv_label_set_text_static(compassStatus, collecting ? "Gira en los 3 ejes" : "Ajuste cancelado");
     lv_obj_invalidate(ui_Screen2);
 }
@@ -561,6 +604,8 @@ static void compassHold(uint32_t now)
 static void finishCalibration()
 {
     collecting = false;
+    lv_obj_set_hidden(compassProgress, true);
+    lv_label_set_text_static(ui_Label1, "---");
     CompassCalibration candidate;
     float spans[3];
     float meanSpan = 0;
@@ -617,7 +662,20 @@ static void updateHeading(uint32_t now)
     if (now - lastMs < 20) return;
     lastMs = now;
 
-    if (collecting && now - calibrationStart >= 30000) finishCalibration();
+    if (collecting)
+    {
+        const uint32_t elapsed = now - calibrationStart;
+        if (elapsed >= COMPASS_CALIBRATION_MS) finishCalibration();
+        else
+        {
+            const int32_t percent = elapsed * 100 / COMPASS_CALIBRATION_MS;
+            if (lv_bar_get_value(compassProgress) != percent)
+            {
+                lv_bar_set_value(compassProgress, percent, LV_ANIM_OFF);
+                lv_label_set_text_fmt(ui_Label1, "%d%%", static_cast<int>(percent));
+            }
+        }
+    }
     int16_t raw[3];
     if (!qmc.getRawMagnetic(&raw[0], &raw[1], &raw[2]))
     {
@@ -950,23 +1008,32 @@ static void startRezero(uint32_t now)
         return;
     }
 
-    rezero = horizon ? Rezero::Horizon : Rezero::Altimeter;
+    rezero = horizon ? Rezero::HorizonWaitRelease : Rezero::Altimeter;
     rezeroStarted = now;
     rezeroSamples = 0;
+    rezeroFilterReady = false;
     rezeroAccelSum = {};
     rezeroGyroSum = {};
-    rezeroMoved = false;
     rezeroPressureSum = 0;
-    showCalibrationNotice(label, horizon ? "Calibrando..." : "Ajustando altitud...", now, false);
+    showCalibrationNotice(label, horizon ? "Suelta el pulsador" : "Ajustando altitud...", now, false);
+}
+
+static void releaseRezero(uint32_t now)
+{
+    rezero = Rezero::Horizon;
+    rezeroStarted = now;
+    showCalibrationNotice(horizonNotice, "Calibrando...", now, false);
 }
 
 static void updateRezero(uint32_t now)
 {
-    if (rezero != Rezero::None && now - rezeroStarted >= 1250)
+    if (rezero == Rezero::Horizon)
     {
-        if (rezero == Rezero::Horizon)
+        const bool steady = rezeroSamples >= 60 && now - rezeroLastSample <= 50 &&
+                            now - rezeroStableSince >= HORIZON_STEADY_MS;
+        if (steady || now - rezeroStarted >= HORIZON_REZERO_TIMEOUT_MS)
         {
-            const bool success = !rezeroMoved && rezeroSamples >= 60 &&
+            const bool success = steady &&
                 applyAttitudeCalibration(rezeroAccelSum, rezeroGyroSum, rezeroSamples, !sensorOk);
             if (success)
             {
@@ -974,22 +1041,24 @@ static void updateRezero(uint32_t now)
                 accelerationValid = false;
                 fusionReady = false;
             }
-            showCalibrationNotice(horizonNotice, success ? "Horizonte calibrado" : "Reintenta sin moverlo",
-                                  now, true);
+            const char *message = success ? "Horizonte calibrado" :
+                                  steady ? "Ajuste fuera de rango" : "Reintenta sin moverlo";
+            showCalibrationNotice(horizonNotice, message, now, true);
+            rezero = Rezero::None;
         }
-        else
+    }
+    else if (rezero == Rezero::Altimeter && now - rezeroStarted >= 1250)
+    {
+        const bool success = rezeroSamples >= 12;
+        if (success)
         {
-            const bool success = rezeroSamples >= 12;
-            if (success)
-            {
-                pressureZero = rezeroPressureSum / rezeroSamples;
-                altOk = true;
-                altReset = true;
-                altitudeReady = varioReady = fusionReady = false;
-            }
-            showCalibrationNotice(altitudeNotice, success ? "Altitud en cero" : "No se pudo calibrar",
-                                  now, true);
+            pressureZero = rezeroPressureSum / rezeroSamples;
+            altOk = true;
+            altReset = true;
+            altitudeReady = varioReady = fusionReady = false;
         }
+        showCalibrationNotice(altitudeNotice, success ? "Altitud en cero" : "No se pudo calibrar",
+                              now, true);
         rezero = Rezero::None;
     }
     if (activeNotice && noticeTemporary && now - noticeShown >= 2000)
@@ -1211,6 +1280,13 @@ void setup()
     lv_obj_set_style_text_align(compassStatus, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text_static(compassStatus, "Deja presionado\npara calibrar");
     lv_obj_align(compassStatus, LV_ALIGN_CENTER, 0, 37);
+    compassProgress = lv_bar_create(ui_Screen2);
+    lv_bar_set_range(compassProgress, 0, 100);
+    lv_obj_set_size(compassProgress, 64, 5);
+    lv_obj_align(compassProgress, LV_ALIGN_CENTER, 0, 59);
+    lv_obj_set_style_bg_color(compassProgress, lv_color_hex(0x454d56), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(compassProgress, lv_color_hex(0x72f233), LV_PART_INDICATOR);
+    lv_obj_set_hidden(compassProgress, true);
     lv_label_set_text(ui_Label1, "---");
 
     baroValue = createVarioScreen(BaroVario, "BARO VARIO", 0x75d9ff);
@@ -1301,7 +1377,7 @@ void loop()
 
     if (sensorOk || (imuConfigured && rezero == Rezero::Horizon)) updateSensor();
     if (altOk || (barometerConfigured && rezero == Rezero::Altimeter)) updateAltitude(now);
-    updateRezero(now);
+    updateRezero(millis());
     updateVarioFusion(now);
     const bool baroAvailable = varioReady && now - altitudeSample <= 500;
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
