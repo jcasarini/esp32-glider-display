@@ -121,6 +121,9 @@ static float rollDeg = 0, pitchDeg = 0;
 static float gravityReference = 9.80665f;
 static float verticalAcceleration;
 static bool accelerationValid;
+static ImuVector latestRawAccel;
+static uint32_t motionSampleMs;
+static bool motionAvailable;
 
 static bool readImuRegisters(uint8_t reg, uint8_t *data, size_t count)
 {
@@ -250,10 +253,14 @@ static void updateSensor()
     if (!readMotion(a, g))
     {
         accelerationValid = false;
+        motionAvailable = false;
         return;
     }
 
     const ImuVector rawAccel{a.acceleration.x, a.acceleration.y, a.acceleration.z};
+    latestRawAccel = rawAccel;
+    motionSampleMs = millis();
+    motionAvailable = true;
     const ImuVector rawGyro{g.gyro.x, g.gyro.y, g.gyro.z};
     const float ax = dot(rawAccel, forwardAxis);
     const float ay = dot(rawAccel, leftAxis);
@@ -283,7 +290,7 @@ static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t acce
 static lv_obj_t *screens[ScreenCount];
 static lv_obj_t *baroValue, *fusedValue, *fusionStatus, *compassStatus;
 static lv_obj_t *soundValue, *soundStatus;
-static lv_obj_t *attitudeReadout, *altitudeMeters;
+static lv_obj_t *attitudeReadout, *altitudeFeet;
 static bool varioFaceValid;
 static int varioFaceTenths;
 static bool collecting = false;
@@ -310,7 +317,7 @@ static void nextScreen()
         altReset = true;
         lastAltFt = lastAltMeters = lastNeedle = -1;
         lv_label_set_text_static(ui_labelfeet, "---");
-        lv_label_set_text_static(altitudeMeters, "---");
+        lv_label_set_text_static(altitudeFeet, "---");
     }
     if (currentScreen == BaroVario) lv_label_set_text_static(baroValue, "--.-");
     if (currentScreen == FusedVario)
@@ -365,12 +372,33 @@ struct CompassCalibration
     float scale[3];
 };
 
+struct CompassMounting
+{
+    CompassCalibration field;
+    int8_t sourceAxis[3]; // Signed, 1-based QMC axis for each MPU axis.
+};
+
+struct CompassSample
+{
+    int16_t magnetic[3];
+    ImuVector gravity;
+};
+
 static bool validCalibration(const CompassCalibration &candidate);
+static bool validMounting(const CompassMounting &candidate);
+static bool fitCompassMounting(CompassMounting &candidate);
+static ImuVector correctedMagnetic(const int16_t *raw, const CompassCalibration &field);
+static ImuVector mapMagnetic(const ImuVector &magnetic, const int8_t *axes);
 
 static CompassCalibration calibration = {{-521.5f, 364.0f, 0}, {1.100f, 0.927f, 1}};
+static int8_t compassAxes[3];
+static bool compassAligned;
 static uint32_t calibrationStart, headingSample;
 static int16_t minimum[3], maximum[3];
 static unsigned samples;
+static CompassSample compassSamples[300];
+static unsigned pairedSamples;
+static uint32_t lastPairedSample;
 
 static bool validCalibration(const CompassCalibration &candidate)
 {
@@ -386,11 +414,96 @@ static bool validCalibration(const CompassCalibration &candidate)
 static void loadCalibration()
 {
     Preferences prefs;
+    if (!prefs.begin("compass", true)) return;
+    CompassMounting mounted{};
+    if (prefs.getBytesLength("mount-v2") == sizeof(mounted) &&
+        prefs.getBytes("mount-v2", &mounted, sizeof(mounted)) == sizeof(mounted) &&
+        validMounting(mounted))
+    {
+        calibration = mounted.field;
+        memcpy(compassAxes, mounted.sourceAxis, sizeof(compassAxes));
+        compassAligned = true;
+        return;
+    }
     CompassCalibration saved;
-    if (prefs.begin("compass", true) &&
-        prefs.getBytesLength("cal-v1") == sizeof(saved) &&
+    if (prefs.getBytesLength("cal-v1") == sizeof(saved) &&
         prefs.getBytes("cal-v1", &saved, sizeof(saved)) == sizeof(saved) &&
         validCalibration(saved)) calibration = saved;
+}
+
+static bool validMounting(const CompassMounting &candidate)
+{
+    int seen = 0;
+    for (int8_t axis : candidate.sourceAxis)
+    {
+        if (abs(axis) < 1 || abs(axis) > 3) return false;
+        seen |= 1 << (abs(axis) - 1);
+    }
+    return seen == 7 && validCalibration(candidate.field);
+}
+
+static ImuVector correctedMagnetic(const int16_t *raw, const CompassCalibration &field)
+{
+    return {(raw[0] - field.offset[0]) * field.scale[0],
+            (raw[1] - field.offset[1]) * field.scale[1],
+            (raw[2] - field.offset[2]) * field.scale[2]};
+}
+
+static ImuVector mapMagnetic(const ImuVector &magnetic, const int8_t *axes)
+{
+    const float values[] = {magnetic.x, magnetic.y, magnetic.z};
+    return {values[abs(axes[0]) - 1] * (axes[0] < 0 ? -1 : 1),
+            values[abs(axes[1]) - 1] * (axes[1] < 0 ? -1 : 1),
+            values[abs(axes[2]) - 1] * (axes[2] < 0 ? -1 : 1)};
+}
+
+static bool fitCompassMounting(CompassMounting &candidate)
+{
+    if (pairedSamples < 60) return false;
+    static ImuVector magneticDirections[300];
+    for (unsigned i = 0; i < pairedSamples; ++i)
+    {
+        const ImuVector magnetic = correctedMagnetic(compassSamples[i].magnetic, candidate.field);
+        if (dot(magnetic, magnetic) < 1.0f) return false;
+        magneticDirections[i] = unit(magnetic);
+    }
+
+    // The angle between local gravity and Earth's field is constant while the
+    // assembly is rotated. Test the 24 right-handed board orientations.
+    const int permutations[][4] = {
+        {1, 2, 3, 1}, {1, 3, 2, -1}, {2, 1, 3, -1},
+        {2, 3, 1, 1}, {3, 1, 2, 1}, {3, 2, 1, -1}
+    };
+    float best = 2.0f, runnerUp = 2.0f;
+    for (const auto &order : permutations)
+    {
+        for (int sx = -1; sx <= 1; sx += 2)
+        {
+            for (int sy = -1; sy <= 1; sy += 2)
+            {
+                const int8_t axes[] = {int8_t(sx * order[0]), int8_t(sy * order[1]),
+                                       int8_t(sx * sy * order[3] * order[2])};
+                float sum = 0, sumSquares = 0;
+                for (unsigned i = 0; i < pairedSamples; ++i)
+                {
+                    const float alignment = dot(mapMagnetic(magneticDirections[i], axes),
+                                                compassSamples[i].gravity);
+                    sum += alignment;
+                    sumSquares += alignment * alignment;
+                }
+                const float mean = sum / pairedSamples;
+                const float score = sqrtf(fmaxf(0, sumSquares / pairedSamples - mean * mean));
+                if (score < best)
+                {
+                    runnerUp = best;
+                    best = score;
+                    memcpy(candidate.sourceAxis, axes, sizeof(axes));
+                }
+                else if (score < runnerUp) runnerUp = score;
+            }
+        }
+    }
+    return best < 0.15f && runnerUp - best > 0.04f;
 }
 
 static void compassHold(uint32_t now)
@@ -403,9 +516,12 @@ static void compassHold(uint32_t now)
     {
         calibrationStart = now;
         samples = 0;
+        pairedSamples = 0;
+        lastPairedSample = now - 100;
         lv_label_set_text(ui_Label1, "---");
     }
-    lv_label_set_text(compassStatus, collecting ? "Rotate on all 3 axes" : "Calibration cancelled");
+    lv_label_set_text_static(compassStatus, collecting ? "Gira en los 3 ejes" : "Ajuste cancelado");
+    lv_obj_invalidate(ui_Screen2);
 }
 
 static void finishCalibration()
@@ -424,21 +540,30 @@ static void finishCalibration()
     {
         if (samples < 100 || spans[axis] < 100 || spans[axis] < meanSpan * 0.5f)
         {
-            lv_label_set_text(compassStatus, "Hold to retry");
+            lv_label_set_text_static(compassStatus, "Intenta de nuevo");
             return;
         }
         candidate.scale[axis] = meanSpan / spans[axis];
     }
-    Preferences prefs;
-    if (!validCalibration(candidate) || !prefs.begin("compass", false) ||
-        prefs.putBytes("cal-v1", &candidate, sizeof(candidate)) != sizeof(candidate))
+    CompassMounting mounted{};
+    mounted.field = candidate;
+    if (!validCalibration(candidate) || !fitCompassMounting(mounted))
     {
-        lv_label_set_text(compassStatus, "Calibration save failed");
+        lv_label_set_text_static(compassStatus, "Gira despacio\nIntenta de nuevo");
+        return;
+    }
+    Preferences prefs;
+    if (!prefs.begin("compass", false) ||
+        prefs.putBytes("mount-v2", &mounted, sizeof(mounted)) != sizeof(mounted))
+    {
+        lv_label_set_text_static(compassStatus, "No se pudo guardar");
         return;
     }
     calibration = candidate;
+    memcpy(compassAxes, mounted.sourceAxis, sizeof(compassAxes));
+    compassAligned = true;
     headingReset = true;
-    lv_label_set_text(compassStatus, "Calibration saved");
+    lv_label_set_text_static(compassStatus, "Ajuste guardado");
 }
 
 static float filteredHeading = 0;
@@ -467,6 +592,7 @@ static void updateHeading(uint32_t now)
             lv_label_set_text(ui_Label1, "---");
             lastHeadingDeg = -1;
             headingReset = true;
+            lv_obj_invalidate(ui_Screen2);
         }
         return;
     }
@@ -479,12 +605,52 @@ static void updateHeading(uint32_t now)
             if (samples == 0 || raw[axis] > maximum[axis]) maximum[axis] = raw[axis];
         }
         ++samples;
+        if (motionAvailable && now - motionSampleMs < 100 &&
+            now - lastPairedSample >= 100 && pairedSamples < 300)
+        {
+            lastPairedSample = now;
+            const float magnitude = sqrtf(dot(latestRawAccel, latestRawAccel));
+            if (fabsf(magnitude - gravityReference) < 0.75f)
+            {
+                CompassSample &sample = compassSamples[pairedSamples++];
+                memcpy(sample.magnetic, raw, sizeof(raw));
+                sample.gravity = unit(latestRawAccel);
+            }
+        }
         return;
     }
 
-    float x = (raw[0] - calibration.offset[0]) * calibration.scale[0];
-    float y = (raw[1] - calibration.offset[1]) * calibration.scale[1];
-    float heading = atan2f(-y, x) * RAD_TO_DEG;
+    const ImuVector field = correctedMagnetic(raw, calibration);
+    float heading;
+    if (compassAligned)
+    {
+        const float roll = rollDeg * DEG_TO_RAD, pitch = pitchDeg * DEG_TO_RAD;
+        const ImuVector up{-sinf(pitch), sinf(roll) * cosf(pitch), cosf(roll) * cosf(pitch)};
+        const ImuVector horizontalLeft = cross(up, {1, 0, 0});
+        const ImuVector mapped = mapMagnetic(field, compassAxes);
+        const ImuVector bodyField{dot(mapped, forwardAxis), dot(mapped, leftAxis), dot(mapped, upAxis)};
+        const float northForward = dot(bodyField, cross(horizontalLeft, up));
+        const float northLeft = dot(bodyField, horizontalLeft);
+        if (!motionAvailable || now - motionSampleMs > 250 || dot(horizontalLeft, horizontalLeft) < 0.03f ||
+            northForward * northForward + northLeft * northLeft < 1.0f)
+        {
+            if (lastHeadingDeg != -1)
+            {
+                lv_label_set_text_static(ui_Label1, "---");
+                lv_obj_invalidate(ui_Screen2);
+            }
+            lastHeadingDeg = -1;
+            headingReset = true;
+            return;
+        }
+        heading = atan2f(northLeft, northForward) * RAD_TO_DEG;
+    }
+    else
+    {
+        // The legacy two-axis reading is only suitable with the boards flat.
+        if (sensorOk && fabsf(upAxis.z) < 0.7071f) return;
+        heading = atan2f(-field.y, field.x) * RAD_TO_DEG;
+    }
     if (heading < 0) heading += 360.0f;
 
     if (headingReset)
@@ -501,8 +667,7 @@ static void updateHeading(uint32_t now)
     if (deg == lastHeadingDeg) return; // redraw only when the degree changes
     lastHeadingDeg = deg;
 
-    // Gauge rotates opposite to heading so the current heading sits at the top
-    lv_img_set_angle(ui_Image1, ((360 - deg) % 360) * 10);
+    lv_obj_invalidate(ui_Screen2);
 
     char buf[8];
     snprintf(buf, sizeof(buf), "%03d", deg);
@@ -684,7 +849,7 @@ static void updateAltitude(uint32_t now)
         lastAltFt = altInt;
         char buf[12];
         snprintf(buf, sizeof(buf), "%d ft", altInt);
-        lv_label_set_text(ui_labelfeet, buf);
+        lv_label_set_text(altitudeFeet, buf);
     }
     const int meters = (int)lroundf(ft * 0.3048f);
     if (meters != lastAltMeters)
@@ -692,7 +857,7 @@ static void updateAltitude(uint32_t now)
         lastAltMeters = meters;
         char buf[12];
         snprintf(buf, sizeof(buf), "%d m", meters);
-        lv_label_set_text(altitudeMeters, buf);
+        lv_label_set_text(ui_labelfeet, buf); // SquareLine's primary readout
     }
 }
 
@@ -773,13 +938,58 @@ static void drawVarioFace(lv_event_t *event)
     lv_draw_rect(ctx, &fill, &fuselage);
 }
 
-static void drawCompassIndex(lv_event_t *event)
+static lv_point_t compassPoint(int angle, int radius)
 {
+    return {static_cast<lv_coord_t>(120 + radius * lv_trigo_sin(angle) / LV_TRIGO_SIN_MAX),
+            static_cast<lv_coord_t>(120 - radius * lv_trigo_cos(angle) / LV_TRIGO_SIN_MAX)};
+}
+
+static void drawCompassDial(lv_event_t *event)
+{
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
     lv_draw_rect_dsc_t fill;
     lv_draw_rect_dsc_init(&fill);
+    fill.bg_opa = LV_OPA_TRANSP;
+    fill.radius = LV_RADIUS_CIRCLE;
+    fill.border_color = lv_color_hex(0x748897);
+    fill.border_opa = LV_OPA_COVER;
+    fill.border_width = 1;
+    const lv_area_t rim = {12, 12, 228, 228};
+    lv_draw_rect(ctx, &fill, &rim);
+
+    const int heading = lastHeadingDeg < 0 ? 0 : lastHeadingDeg;
+    static const char *const marks[] = {"N", "3", "6", "E", "12", "15", "S", "21", "24", "O", "30", "33"};
+    lv_draw_label_dsc_t label;
+    lv_draw_label_dsc_init(&label);
+    label.color = lv_color_hex(0xdfe6eb);
+    label.align = LV_TEXT_ALIGN_CENTER;
+    lv_draw_line_dsc_t tick;
+    lv_draw_line_dsc_init(&tick);
+    tick.color = label.color;
+    tick.width = 1;
+
+    for (int degrees = 0; degrees < 360; degrees += 5)
+    {
+        const int angle = degrees - heading;
+        const bool major = degrees % 30 == 0;
+        const lv_point_t outer = compassPoint(angle, 81);
+        const lv_point_t inner = compassPoint(angle, major ? 71 : 76);
+        lv_draw_line(ctx, &tick, &outer, &inner);
+        if (major)
+        {
+            const lv_point_t center = compassPoint(angle, 94);
+            const lv_coord_t top = center.y - lv_font_get_line_height(label.font) / 2;
+            const lv_area_t textArea = {static_cast<lv_coord_t>(center.x - 12), top,
+                                        static_cast<lv_coord_t>(center.x + 12),
+                                        static_cast<lv_coord_t>(top + lv_font_get_line_height(label.font) - 1)};
+            lv_draw_label(ctx, &label, &textArea, marks[degrees / 30], nullptr);
+        }
+    }
+
+    lv_draw_rect_dsc_init(&fill);
     fill.bg_color = lv_color_hex(0x72f233);
-    const lv_point_t pointer[] = {{112, 16}, {128, 16}, {120, 28}};
-    lv_draw_triangle(lv_event_get_draw_ctx(event), &fill, pointer);
+    const lv_point_t pointer[] = {{113, 33}, {127, 33}, {120, 42}};
+    lv_draw_triangle(ctx, &fill, pointer);
 }
 
 static lv_obj_t *createVarioScreen(Screen index, const char *name, uint32_t accent)
@@ -846,18 +1056,24 @@ void setup()
     lv_obj_set_style_pad_left(attitudeReadout, 5, 0);
     lv_obj_set_style_pad_right(attitudeReadout, 5, 0);
     instrumentLabel(ui_Screen3, "ALT", 0, -43, 0x75d9ff);
-    altitudeMeters = instrumentLabel(ui_Screen3, "---", 0, 57, 0x75d9ff);
+    altitudeFeet = instrumentLabel(ui_Screen3, "---", 0, 57, 0x75d9ff);
+    lv_obj_add_flag(ui_Image1, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_Image2, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(ui_Screen2, lv_color_hex(0x090e14), 0);
+    lv_obj_set_style_bg_opa(ui_Screen2, LV_OPA_COVER, 0);
     lv_obj_align(ui_Label1, LV_ALIGN_CENTER, 0, 0);
+#if LV_FONT_MONTSERRAT_32
+    lv_obj_set_style_text_font(ui_Label1, &lv_font_montserrat_32, 0);
+#else
     lv_obj_set_style_text_font(ui_Label1, &ui_font_Font2, 0);
-    lv_obj_set_style_transform_pivot_x(ui_Label1, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(ui_Label1, lv_pct(50), 0);
-    lv_obj_set_style_transform_zoom(ui_Label1, 384, 0); // 1.5x the 20 px font
-    lv_obj_add_event_cb(ui_Screen2, drawCompassIndex, LV_EVENT_DRAW_POST, nullptr);
+#endif
+    lv_obj_add_event_cb(ui_Screen2, drawCompassDial, LV_EVENT_DRAW_MAIN_END, nullptr);
     compassStatus = lv_label_create(ui_Screen2);
+    lv_obj_set_width(compassStatus, 124);
     lv_obj_set_style_text_color(compassStatus, lv_color_hex(0xffffff), 0);
-    lv_label_set_text(compassStatus, "Hold to calibrate");
-    lv_obj_align(compassStatus, LV_ALIGN_CENTER, 0, 30);
+    lv_obj_set_style_text_align(compassStatus, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text_static(compassStatus, "Deja presionado\npara calibrar");
+    lv_obj_align(compassStatus, LV_ALIGN_CENTER, 0, 37);
     lv_label_set_text(ui_Label1, "---");
 
     baroValue = createVarioScreen(BaroVario, "BARO VARIO", 0x75d9ff);
@@ -914,7 +1130,7 @@ void setup()
     else
     {
         Serial.println("QMC5883P not found!");
-        lv_label_set_text(compassStatus, "Compass unavailable");
+        lv_label_set_text_static(compassStatus, "Sin datos de rumbo");
     }
 
     if (i2cReady && (bmp.begin(0x76) || bmp.begin(0x77)))
@@ -954,7 +1170,7 @@ void loop()
     const bool baroAvailable = varioReady && now - altitudeSample <= 500;
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
     const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
-    if (headingOk && currentScreen == Compass) updateHeading(now);
+    if (headingOk && currentScreen == Compass) updateHeading(millis());
 
     if (currentScreen == Horizon && now - lastUpdate >= DISPLAY_REFRESH_MS)
     {
@@ -975,7 +1191,7 @@ void loop()
         if (!altReset)
         {
             lv_label_set_text_static(ui_labelfeet, "---");
-            lv_label_set_text_static(altitudeMeters, "---");
+            lv_label_set_text_static(altitudeFeet, "---");
         }
         altReset = true;
         lastAltFt = lastAltMeters = -1;
