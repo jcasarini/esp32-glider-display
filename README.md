@@ -1,6 +1,7 @@
 # ESP32 Glider Display
 
 A six-screen instrument display for a Seeed Studio XIAO ESP32S3 Plus and a 240 × 240 round GC9A01 TFT. The firmware uses **LVGL 9.6.0** and LovyanGFX. The project is a hobby prototype for bench testing and model aircraft.
+Based on https://abidcg.blogspot.com/2026/11/attitude-indicator-esp32.html
 
 ## Screens
 
