@@ -31,7 +31,7 @@ extern "C"
 #define PIN_SCL    6 // XIAO D5
 #define PIN_SDA    5 // XIAO D4
 #define PIN_BTN    8 // XIAO D9, momentary switch to GND
-#define PIN_BUZZER 2 // XIAO D1, passive piezo or buzzer driver input
+#define PIN_BUZZER 1 // XIAO D0, passive piezo or buzzer driver input
 
 // ---------------- Display (GC9A01, config in LGFX_GC9A01.hpp) ----------------
 LGFX display;
@@ -824,6 +824,8 @@ static bool fusionReady;
 static constexpr float AUDIO_CLIMB_START = 0.2f;
 static constexpr float AUDIO_SINK_START = -2.5f;
 static bool buzzerReady;
+static bool startupChimePlaying;
+static uint32_t startupChimeStarted;
 static constexpr uint8_t BUZZER_CHANNEL = 0; // Arduino-ESP32 2.x
 
 static void initBuzzer()
@@ -866,6 +868,27 @@ static const char *updateSoundVario(uint32_t now, bool available, float speed)
         status = !available ? "Data unavailable" : !buzzerReady ? "Buzzer unavailable" : "Quiet";
     }
     climbing = climb;
+
+    if (startupChimePlaying)
+    {
+        struct ChimeStep { unsigned hz; uint16_t durationMs; };
+        static constexpr ChimeStep chime[] = {
+            {0, 100}, {784, 85}, {0, 45}, {1047, 85}, {0, 105},
+            {880, 85}, {0, 35}, {1319, 235}, {0, 180}
+        };
+        uint32_t elapsed = now - startupChimeStarted;
+        startupChimePlaying = false;
+        for (const ChimeStep &step : chime)
+        {
+            if (elapsed < step.durationMs)
+            {
+                hz = step.hz;
+                startupChimePlaying = true;
+                break;
+            }
+            elapsed -= step.durationMs;
+        }
+    }
 
     if (hz != lastHz)
     {
@@ -1383,6 +1406,8 @@ void setup()
     Serial.printf("Free heap: %u, largest block: %u\n",
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    startupChimeStarted = millis();
+    startupChimePlaying = buzzerReady;
 }
 
 void loop()

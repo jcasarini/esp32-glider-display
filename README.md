@@ -30,7 +30,7 @@ Use a XIAO ESP32S3 Plus, an MPU6050, a QMC5883P, a BMP280, a GC9A01 SPI display,
 | GC9A01 | CS | D6 | 43 |
 | GC9A01 | RST or RES | D7 | 44 |
 | Momentary pushbutton | Switch to GND | D9 | 8 |
-| Passive piezo or buzzer driver | PWM signal | D1 | 2 |
+| Passive piezo or buzzer driver | PWM signal | D0 | 1 |
 | Sensors and display | VCC for 3.3 V-compatible modules | 3V3 | — |
 | All peripherals | GND or return | GND | — |
 
@@ -55,7 +55,7 @@ The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** p
 - **Zero the horizon.** On the horizon screen, hold the button for about 1.2 seconds and release it when **Suelta el pulsador** appears. Keep the assembly still at the desired zero. After release, the firmware lets the unit settle, filters out small sensor fluctuations, and waits for a steady sample window. **Horizonte calibrado** confirms the new pitch and roll zero and disappears after two seconds.
 - **Calibrate the compass.** On the compass screen, hold the button for about 1.2 seconds. Slowly turn the whole assembly around its vertical axis, tumble it forward and back, then roll it like a steering wheel. Keep the compass and IMU fixed relative to each other. The bar and percentage show elapsed time in the 30-second calibration. **Ajuste guardado** confirms the calibration passed and was saved to flash. Hold the button again to cancel. The firmware detects relative sensor alignment in 90° increments.
 - **Zero the altimeter.** On the altimeter screen, hold the button for about 1.2 seconds at the desired reference elevation. Wait at that elevation while the firmware averages the pressure. **Altitud en cero** confirms the new **0 m / 0 ft** reference and disappears after two seconds.
-- **Check sound.** Enter **SOUND VARIO** to enable the piezo output. Sound stops when you leave the screen or pressure data goes stale.
+- **Check sound.** The passive piezo on **D0** plays a short four-note chime once after startup. Enter **SOUND VARIO** to hear the climb and sink tones. Those tones stop when you leave the screen or pressure data goes stale.
 
 Horizon and altimeter references are set again at power-on. A successful compass calibration is saved across restarts.
 
