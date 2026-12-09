@@ -59,6 +59,16 @@ The sensors share a **100 kHz** I²C bus. This wiring requires one **4.7 kΩ** p
 
 Horizon and altimeter references are set again at power-on. A successful compass calibration is saved across restarts.
 
+## XCSoar on Android
+
+The experimental Bluetooth feed is on the `xcsoar-sync` branch. If you cloned `main`, run `git switch xcsoar-sync` before building. This feature uses the BLE library bundled with **Arduino-ESP32 3.3.12**. If the default app partition is too small, select **Tools → Partition Scheme → 16M Flash (3MB APP/9.9MB FATFS)**.
+
+1. Upload the firmware and turn on Bluetooth on the phone. Grant XCSoar Nearby Devices permission if Android asks.
+2. In **XCSoar 7.45 or later**, open its device settings, select a **BLE serial** port, and choose **Glider Vario**. Set the driver to **Generic**. Connect from XCSoar. [XCSoar BLE and LK8EX1 release notes](https://github.com/XCSoar/XCSoar/discussions/2566)
+3. Check that XCSoar receives barometric altitude and climb or sink rate. Use the phone GPS for position and ground speed.
+
+The XIAO sends fresh BMP280 pressure in pascals and barometric vertical speed in cm/s at up to **5 Hz**, using `$LK8EX1` over Nordic UART BLE. Zeroing the local altimeter does not change the pressure or vario stream. The feed runs on every screen and stops sending readings when pressure is stale. Bluetooth is for live telemetry. There is no flight-log or settings exchange.
+
 ## Troubleshooting
 
 | Symptom | Check |

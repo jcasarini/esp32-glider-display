@@ -19,6 +19,7 @@
 
 #include <LovyanGFX.hpp>
 #include "LGFX_GC9A01.hpp"
+#include "xcsoar_ble.h"
 
 extern "C"
 {
@@ -793,7 +794,9 @@ static const float ALT_FILTER = 0.2f;
 Adafruit_BMP280 bmp;
 static bool barometerConfigured;
 static bool altOk = false;
-static float pressureZero = 1013.25f; // hPa
+static constexpr float STANDARD_PRESSURE_HPA = 1013.25f;
+static float pressureZero = STANDARD_PRESSURE_HPA;
+static int32_t latestPressurePa;
 static float filteredAltFt = 0;
 
 static bool calibrateAltitude()
@@ -944,11 +947,12 @@ static void updateAltitude(uint32_t now)
     }
     if (!altOk) return;
 
-    float altitude = 44330.0f * (1.0f - powf(p / pressureZero, 0.1903f));
+    latestPressurePa = lroundf(p * 100.0f);
+    const float pressureAltitude = 44330.0f * (1.0f - powf(p / STANDARD_PRESSURE_HPA, 0.1903f));
     uint32_t elapsed = now - altitudeSample;
     if (!altitudeReady || elapsed > 500)
     {
-        varioAltitude = altitude;
+        varioAltitude = pressureAltitude;
         verticalSpeed = 0;
         altitudeReady = true;
         varioReady = false;
@@ -956,7 +960,7 @@ static void updateAltitude(uint32_t now)
     else
     {
         float dt = elapsed * 0.001f;
-        float change = (altitude - varioAltitude) * dt / (0.35f + dt);
+        float change = (pressureAltitude - varioAltitude) * dt / (0.35f + dt);
         varioAltitude += change;
         verticalSpeed += (change / dt - verticalSpeed) * dt / (0.65f + dt);
         varioReady = true;
@@ -964,6 +968,7 @@ static void updateAltitude(uint32_t now)
     altitudeSample = now;
     if (currentScreen != Altimeter) return;
 
+    const float altitude = 44330.0f * (1.0f - powf(p / pressureZero, 0.1903f));
     float altFt = altitude * 3.28084f;
 
     if (altReset)
@@ -1097,7 +1102,6 @@ static void updateRezero(uint32_t now)
             pressureZero = rezeroPressureSum / rezeroSamples;
             altOk = true;
             altReset = true;
-            altitudeReady = varioReady = fusionReady = false;
         }
         showCalibrationNotice(altitudeNotice, success ? "Altitud en cero" : "No se pudo calibrar",
                               now, true);
@@ -1406,6 +1410,7 @@ void setup()
     Serial.printf("Free heap: %u, largest block: %u\n",
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    initXcsoarBle();
     startupChimeStarted = millis();
     startupChimePlaying = buzzerReady;
 }
@@ -1424,6 +1429,8 @@ void loop()
     updateRezero(millis());
     updateVarioFusion(now);
     const bool baroAvailable = varioReady && now - altitudeSample <= 500;
+    updateXcsoarBle(now, altitudeReady && now - altitudeSample <= 500 ? latestPressurePa : 0,
+                    baroAvailable, verticalSpeed);
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
     const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
     if (headingOk && currentScreen == Compass) updateHeading(millis());
