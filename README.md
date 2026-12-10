@@ -67,7 +67,7 @@ The experimental Bluetooth feed is on the `xcsoar-sync` branch. If you cloned `m
 2. In **XCSoar 7.45 or later**, open its device settings, select a **BLE serial** port, and choose **Glider Vario**. Set the driver to **Generic**. Connect from XCSoar. [XCSoar BLE and LK8EX1 release notes](https://github.com/XCSoar/XCSoar/discussions/2566)
 3. Check that XCSoar receives barometric altitude and climb or sink rate. Use the phone GPS for position and ground speed.
 
-The XIAO sends fresh BMP280 pressure in pascals and barometric vertical speed in cm/s at up to **5 Hz**, using `$LK8EX1` over Nordic UART BLE. Zeroing the local altimeter does not change the pressure or vario stream. The feed runs on every screen and stops sending readings when pressure is stale. Bluetooth is for live telemetry. There is no flight-log or settings exchange.
+The XIAO sends fresh BMP280 pressure in pascals and vertical speed in cm/s at up to **5 Hz**, using `$LK8EX1` over Nordic UART BLE. The vario field uses the same BMP280 + MPU6050 estimate as **FUSED VARIO** and falls back to barometric vertical speed when fusion is unavailable. Zeroing the local altimeter does not change the pressure or vario stream. The feed runs on every screen and stops sending readings when pressure is stale. Bluetooth is for live telemetry. There is no flight-log or settings exchange.
 
 ## Troubleshooting
 

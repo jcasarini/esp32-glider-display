@@ -1429,9 +1429,9 @@ void loop()
     updateRezero(millis());
     updateVarioFusion(now);
     const bool baroAvailable = varioReady && now - altitudeSample <= 500;
-    updateXcsoarBle(now, altitudeReady && now - altitudeSample <= 500 ? latestPressurePa : 0,
-                    baroAvailable, verticalSpeed);
     const float assistedSpeed = fusionReady ? fusedSpeed : verticalSpeed;
+    updateXcsoarBle(now, altitudeReady && now - altitudeSample <= 500 ? latestPressurePa : 0,
+                    baroAvailable, assistedSpeed);
     const char *audioStatus = updateSoundVario(now, baroAvailable, assistedSpeed);
     if (headingOk && currentScreen == Compass) updateHeading(millis());
     if (compassSavedNotice && millis() - compassSavedAt >= COMPASS_SAVED_NOTICE_MS)
